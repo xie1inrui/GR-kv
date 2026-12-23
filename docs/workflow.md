@@ -4,16 +4,16 @@
 
 仓库默认分支为 `main`。首版只保留项目首页、忽略规则和团队协作模板。所有测试与开发先进入 `bench`，临时功能分支的 PR 以 `bench` 为目标。发布时固定已测试的提交号，通过 `bench → main` 的 PR 复核。不要把测试版直接推到主分支。
 
-合入主分支前检查 CPU 测试、910B 单卡运行记录、模型与轨迹版本、性能结论和已知限制。私有库权限及套餐允许时，为 main 设置至少一人复核和必需的 CPU 检查。
+合入主分支前检查 CPU 测试、910B 单卡运行记录、模型与轨迹版本、性能结论和已知限制。建议为 main 设置至少一人复核和必需的 CPU 检查。
 
 ## 服务器检出与更新
 
-从 GitHub 的 Code 菜单复制已授权的仓库 URL。服务器推荐使用只读凭据，令牌不要写入仓库 URL、脚本或聊天。
+公开仓库可通过 HTTPS 直接克隆。令牌不要写入仓库 URL、脚本或聊天。
 
 ```bash
-# 首次在服务器上执行。先把 REPO_URL 设为实际克隆地址。
-git clone --branch bench "${REPO_URL:?请先设置仓库地址}" gr-memory-lab
-cd gr-memory-lab
+# 首次在服务器上执行
+git clone --branch bench https://github.com/xie1inrui/GR-kv.git
+cd GR-kv
 git branch --show-current
 git rev-parse HEAD
 ```

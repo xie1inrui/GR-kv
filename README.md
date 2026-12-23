@@ -1,4 +1,8 @@
-# GR Memory Lab　生成式推荐的用户 KV 缓存与压缩
+# GR-kv
+
+Memory Management and KV Cache Compression for Generative Recommendation
+
+## 生成式推荐的用户 KV 缓存与压缩
 
 这是 `bench` 分支的开发与测试指南。团队从 `bench` 创建任务分支，先合入 `bench`，实机结果通过复核后再发起 `bench → main` 的 Pull Request。服务器首次检出选择 `bench`，已有检出在工作区干净时执行 `git pull --ff-only origin bench`。
 
@@ -10,7 +14,15 @@
 
 ## 在服务器上运行 vLLM-GR
 
-适用环境为装好驱动的 Linux ARM64 昇腾 A2 宿主机，具备 Docker Buildx。进入仓库根目录。首次用 `bash scripts/prepare.sh` 构建固定版镜像并准备 Qwen3-1.7B 和 Amazon 评分表。常用操作只有两个入口。
+适用环境为装好驱动的 Linux ARM64 昇腾 A2 宿主机，具备 Docker Buildx。进入仓库根目录。首次检出时执行以下命令。
+
+```bash
+git clone --branch bench https://github.com/xie1inrui/GR-kv.git
+cd GR-kv
+git rev-parse --short HEAD
+```
+
+首次用 `bash scripts/prepare.sh` 构建固定版镜像并准备 Qwen3-1.7B 和 Amazon 评分表。常用操作只有两个入口。
 
 | 终端 | 命令 | 用途 |
 | --- | --- | --- |
