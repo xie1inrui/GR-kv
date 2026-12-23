@@ -1,0 +1,14 @@
+# Unconstrained Beam workload. These are experimental settings, not Amazon SID codes.
+attention-config:
+  backend: CUSTOM
+gr:
+  constraint_mode: none
+  beam_width: [128, 128, 128]
+  candidate_width: [128, 128, 128]
+  max_decode_steps: 3
+  result_width: 128
+  worker_decision: true
+  beam_batch_sizes: [1]
+  beam_graph_enabled: false
+  prefill_graph_enabled: false
+  sid_stage_vocab: false

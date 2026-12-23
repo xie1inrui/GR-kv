@@ -1,0 +1,40 @@
+{
+  "model": {
+    "checkpoint": "Qwen/Qwen3-1.7B",
+    "target": "Decoder-only + Semantic ID",
+    "num_hidden_layers": 28,
+    "hidden_size": 2048,
+    "num_attention_heads": 16,
+    "num_key_value_heads": 8,
+    "head_dim": 128,
+    "intermediate_size": 6144,
+    "hidden_act": "silu",
+    "backbone_b_approx": 1.4,
+    "embedding_and_head_b_approx": 0.3,
+    "kv_dtype": "bfloat16",
+    "history_tokens": 1000,
+    "sid_depth": null,
+    "beam_width": null
+  },
+  "hardware_reference": {
+    "device": "Ascend 910B4",
+    "compute_label": "280T",
+    "hbm_gb": 32,
+    "bandwidth_tb_s": 0.8
+  },
+  "benchmark": {
+    "kv_pool_gib": 22,
+    "resident_users": 200,
+    "user_pool": 30000,
+    "target_requests_per_s": 35,
+    "duration_s": 1800,
+    "latency_limit_ms": 100,
+    "latency_statistic": null,
+    "hit_rate_strictly_above": 0.95
+  },
+  "offline": {
+    "seed": 42,
+    "zipf_exponent": 1.2,
+    "illustrative_block_tokens": 128
+  }
+}
