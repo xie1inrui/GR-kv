@@ -28,6 +28,7 @@
 *.trace.json
 
 # 本地环境、凭据和合作材料
+/AGENTS.md
 /private/
 .env
 .env.*
