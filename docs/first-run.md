@@ -38,6 +38,19 @@ bash scripts/prepare.sh
 
 准备脚本等价于依次执行 `bash scripts/prepare.sh image` 和 `bash scripts/prepare.sh data`。前者构建固定版 GR 镜像，后者下载并校验 Qwen3-1.7B 全目录约 4.08 GB、Video_Games 评分表约 12.8 MB。首次不需要 Amazon 全量评论、商品图片、0.6B 或 OneRec 权重。若多人共用目录，可在准备和启动的终端均设置 `export GR_ROOT=/data/gr/public`。下载目录须允许创建硬链接。
 
+**下载慢或中断时**，在原仓库根目录、相同的 `GR_ROOT` 下运行：
+
+```bash
+python3 scripts/assets.py qwen17 --jobs 4
+python3 scripts/assets.py qwen17 --check
+```
+
+ModelScope 的两个权重文件按顺序处理，单个大文件默认用 4 条连接并行下载。进度行显示当前文件的完成比例、本轮平均速度和预计剩余时间。中断后重跑第一条命令即可续传。可以把并发调为 2 或 8，无需清空进度。共享网络限速时，增加连接未必提速。
+
+**只在从旧版脚本切换时**，若旧进程仍在下载，先别停止。另开终端进入同一份仓库，更新 `bench` 后运行 `python3 scripts/assets.py qwen17 --save-partial`。看到 `Saved ... bytes` 后再在原终端按 Ctrl+C，然后用上面的命令续传。此操作复制当时已有的字节，原进程之后下载的少量数据可能需要重下。若没有找到临时文件，先核对下载目录与旧进程状态。
+
+大文件按 64 MiB 分段，断点放在模型版本目录的 `.downloads/` 下。组装时会额外占用约一个分片的磁盘空间。仅在大小及 SHA-256 一致后发布完整文件。校验失败的分段会隔离为 `.bad-*`，重新执行会从头获取该文件。如果服务器忽略 Range，脚本退回普通单连接下载，该模式没有分段续传。
+
 - [固定的 vLLM-GR 版本](https://github.com/vllm-project/vllm-gr/tree/4aaaaeca81d05def8962e1ac951f78291eb24efe) 的 [NPU 构建说明](https://github.com/vllm-project/vllm-gr/blob/4aaaaeca81d05def8962e1ac951f78291eb24efe/docs/getting_started/installation/npu.md)指定 Linux ARM64、CANN 9.3.0、vLLM 0.36.0rc0、torch 与 torch-npu 2.14.0、xLLM 算子和 GR 的原生 Ascend 插件。与之前的普通 vLLM-Ascend 镜像分开。构建需要访问上游镜像、代码和依赖源，可能是第一次最耗时的步骤。
 - **无外网时**，在有网 ARM64 构建机准备同一套资源。用 `docker save -o gr4-image.tar gr4-ascend:4aaaaeca` 导出，服务器用 `docker load -i gr4-image.tar` 加载。复制 `assets/models/` 与 `assets/datasets/` 后分别执行 `python3 scripts/assets.py qwen17 --check` 和 `python3 scripts/assets.py games --check`。内网已有同版镜像可设置 `GR_IMAGE`。请保留仓库中的版本清单。
 - **可选正对照**，若要先确认上游真实 SID 通路，或 Qwen 无约束 Beam 不兼容，在有网环境用 `hf download OpenOneRec/OneRec-1.7B --local-dir "${GR_ROOT:-$PWD/assets}/models/OneRec-1.7B"` 下载可信权重并记录 revision。需要保留准备镜像时的固定 GR 源码目录。执行 `NPU_ID=0 bash scripts/start.sh onerec`，该模式单独起服、用上游两条 SID 样本校验目录、打印 `SUCCESS` 后退出。不要与 Qwen 服务同时占用同一张卡。示例会信任模型代码，仅使用审查过的快照。
