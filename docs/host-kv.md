@@ -2,6 +2,8 @@
 
 第一轮只加一项能力，即同机 NPU 与 CPU 内存之间的 KV 双向传输。使用现有单卡 `grkv` 容器、Qwen3-1.7B BF16 和未压缩的 KV。暂不引入 SSD、独立 Embedding Cache、真实 SID 或 Beam。以下命令供服务器操作员执行，尚无本项目实机结论。
 
+先读[难题 4 共享基线](project-context.md)中的 1,000 token 例子。本文给出该路径的实现依据和执行命令。
+
 ## 为什么选这个实现
 
 | 方案 | 能力 | 本轮选择 |
@@ -12,6 +14,21 @@
 | [LMCache-Ascend](https://github.com/LMCache/LMCache-Ascend) | 扩展 KV 存储层和传输能力 | 增加额外组件和版本配套，留作后续对照 |
 
 实现依据为容器报告的 vLLM-Ascend `1557e5b95` 与 vLLM `65ada0c40` 对应的公开源码。可查 [Ascend 注册](https://github.com/vllm-project/vllm-ascend/blob/1557e5b95/vllm_ascend/distributed/kv_transfer/__init__.py)、[单卡用例](https://github.com/vllm-project/vllm-ascend/blob/1557e5b95/tests/e2e/pull_request/one_card/test_cpu_offloading.py)、[来源计数](https://github.com/vllm-project/vllm/blob/65ada0c40e18d1100deee9c3deb351326a309e82/vllm/v1/metrics/stats.py#L445-L482)和[传输指标](https://github.com/vllm-project/vllm/blob/65ada0c40e18d1100deee9c3deb351326a309e82/vllm/distributed/kv_transfer/kv_connector/v1/offloading/metrics.py)。开发镜像可能含有本地修改，实机以启动日志和计数为准。
+
+## 异步搬运的边界
+
+以下结论限定在[本项目的连接器配置](../grbench/host_kv.py)和上面两个上游版本。这里的 Block 是一段连续 token 对应的 KV。一个传输块对应一个设备逻辑块，多个块可合成一次搬运任务。调度器按请求判断回读完成。
+
+| 环节 | 当前实现 | 源码 |
+| --- | --- | --- |
+| D2H 写入 Host | 完整块可在计算后写出。常规写任务延至下一引擎步提交，复制流先等模型流写完。HBM 驱逐和 Host 写入是不同事件，有限的 CPU 池也可能淘汰旧块 | [写任务提交](https://github.com/vllm-project/vllm/blob/65ada0c40e18d1100deee9c3deb351326a309e82/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py#L256-L297) |
+| H2D 查找与回读 | 请求到达后，按 token 前缀和缓存盐匹配。先找设备连续前缀，再从该边界查 Host，遇到缺块就停。已在 HBM 的前缀不用重复传输 | [连续匹配](https://github.com/vllm-project/vllm/blob/65ada0c40e18d1100deee9c3deb351326a309e82/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py#L443-L473) |
+| 异步复制 | 昇腾按方向管理 NPU Stream 和 Event，以 `swap_blocks_batch` 批量提交 DMA。同方向任务按事件排序，可与不依赖这些数据的计算重叠 | [昇腾传输实现](https://github.com/vllm-project/vllm-ascend/blob/1557e5b95/vllm_ascend/distributed/kv_transfer/kv_pool/kv_offload/native/cpu_npu.py#L117-L205) |
+| 请求等待 | 同步加载预算默认为 0。异步回读时，调度器给该请求分配 0 个新计算 token，置为 `WAITING_FOR_REMOTE_KVS`。收到完成通知后才恢复调度，期间可运行其他请求 | [默认预算](https://github.com/vllm-project/vllm/blob/65ada0c40e18d1100deee9c3deb351326a309e82/vllm/distributed/kv_transfer/kv_connector/v1/offloading/state.py#L236-L239) · [暂停计算](https://github.com/vllm-project/vllm/blob/65ada0c40e18d1100deee9c3deb351326a309e82/vllm/v1/core/sched/scheduler.py#L1325-L1329) · [恢复条件](https://github.com/vllm-project/vllm/blob/65ada0c40e18d1100deee9c3deb351326a309e82/vllm/v1/core/sched/scheduler.py#L3727-L3737) |
+
+当前连接器的 [`wait_for_layer_load` 与 `save_kv_layer`](https://github.com/vllm-project/vllm/blob/65ada0c40e18d1100deee9c3deb351326a309e82/vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py#L120-L141) 均为空实现。提前预测下一个用户、计算第 L 层时加载后续层、同层先算驻留块再用在线 Softmax 合并回读块，都是可研究的方案。Attention 内核自身的分块计算不能证明有 Host 搬算流水。
+
+**验证重叠**　先确认采集窗口内有 KV 回读，再将该次 H2D 起止、其他请求的计算区间、回读完成通知和本请求恢复执行的时刻放到同一时间轴。若无法关联到请求，只报告设备级重叠。实际延迟收益看同负载下无 Profiling 的对照。独立探针串行执行，只验证能否读回。
 
 ## 第一次执行
 

@@ -4,15 +4,22 @@ Memory Management and KV Cache Compression for Generative Recommendation
 
 ## 生成式推荐的用户 KV 缓存与压缩
 
+**新窗口、开发者和评审先读 [难题 4 共享基线](docs/project-context.md)**。用一次用户复访说明哪些 KV 要搬、谁在等待、哪些计算可以重叠，以及 Amazon 回放离目标场景还有哪些差距。
+
 这是 `bench` 分支的开发与测试指南。团队从 `bench` 创建任务分支，先合入 `bench`，实机结果通过复核后再发起 `bench → main` 的 Pull Request。服务器首次检出选择 `bench`，已有检出在工作区干净时执行 `git pull --ff-only origin bench`。
 
-首阶段以 **Qwen3-1.7B、每用户 1,000 个历史 token、22 GiB KV 池、最多 200 个驻留用户** 为基准。优先用一张独占 910B3，排队时可换 910B1。910B4 是参考环境。310P 与 910B 先做同容量、同精度对照，再决定哪些回归可以交给 310P。详见[硬件与迁移测试](docs/baseline.md)和[两张规格表](docs/spec.md)。
+首阶段以 **Qwen3-1.7B、每用户 1,000 个历史 token、22 GiB KV 池** 为基准。200 人是参考容量，Host 配对实验按块管理实际驻留。优先用一张独占 910B3，排队时可换 910B1。910B4 是参考环境。310P 与 910B 先做同容量、同精度对照，再决定哪些回归可以交给 310P。详见[硬件与迁移测试](docs/baseline.md)和[两张规格表](docs/spec.md)。
 
 **当前工作**　[Host KV 卸载与恢复基线](docs/host-kv.md)。在普通 vLLM-Ascend 的单卡容器中，对比相同 Amazon 请求打开与关闭原生 CPU 卸载的差异。单独检查从设备淘汰后的回读。脚本未做实机验证。
 
 [第一阶段的请求分布对照](docs/grkv-round.md)保持原有入口。Host 对照使用稳定用户键，实际 HBM 由 22 GiB 的块池管理。
 
+<details>
+<summary>查看早期访问顺序对照图（不含当前 Host 卸载实验）</summary>
+
 ![第一轮基线与待确认事项](docs/kv-baseline.png)
+
+</details>
 
 [服务器首测与 SID 说明](docs/first-run.md)　[性能跟踪](docs/profiling.md)　[GitHub 与多窗口协作](docs/workflow.md)　[实验与人员分工](docs/team.md)　[模型精度与 GQA](docs/precision.md)　[参数文件](configs/reference.json)　[资源清单](configs/assets.lock.json)
 
@@ -60,7 +67,7 @@ python3 -m grbench --scenario all --out runs/first-replay
 | 阶段 | 输入与实现 | 可交付结果 |
 | --- | --- | --- |
 | 1　访问与调度 | 真实评论顺序、均匀和 Zipf 请求。`grbench/traces.py` 构建轨迹，`grbench/cache.py` 比较 LRU 与理论最优置换 | 访问分布、首访上限、固定用户数下的命中率和调度改进空间 |
-| 2　模型与硬件 | 相同计划到达时间、相同用户历史、原始 Qwen3-1.7B，显式限制 KV 预算。用 `scripts/test.sh` 驱动开环压测 | 本地前缀复用、实际块数、吞吐、排队、尾时延和搬运成本。完整历史到达时刻的驻留率仍需独立观测 |
+| 2　模型与硬件 | 相同计划到达时间、相同用户历史、原始 Qwen3-1.7B，显式限制 KV 预算。当前用 `scripts/grkv_round.py` 对照 Host 开关，独立 vLLM-GR 环境用 `scripts/test.sh` | 本地前缀复用、实际块数、吞吐、排队、尾时延和搬运成本。完整历史到达时刻的驻留率仍需独立观测 |
 | 3　推荐与压缩 | 约定的推荐权重、商品到 Semantic ID 映射、候选库与时间切分。固定未压缩基线再变更策略 | 在同一场景同时报告用户级 HBM 命中率、KV 实占压缩率、NDCG@100 损失及性能 |
 
 ## 已复现的 CPU 离线对照

@@ -1,4 +1,6 @@
-# 第一轮单卡实验
+# 独立 vLLM-GR 环境的单卡实验
+
+现有普通 vLLM-Ascend 容器 `grkv` 使用[Host 配对实验](host-kv.md)。本文的 Beam 和服务启动参数仅用于独立的 vLLM-GR 环境。不同阶段的范围见[共享基线](project-context.md)。
 
 ## 先区分两种问题
 
