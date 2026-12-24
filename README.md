@@ -8,11 +8,13 @@ Memory Management and KV Cache Compression for Generative Recommendation
 
 首阶段以 **Qwen3-1.7B、每用户 1,000 个历史 token、22 GiB KV 池、最多 200 个驻留用户** 为基准。优先用一张独占 910B3，排队时可换 910B1。910B4 是参考环境。310P 与 910B 先做同容量、同精度对照，再决定哪些回归可以交给 310P。详见[硬件与迁移测试](docs/baseline.md)和[两张规格表](docs/spec.md)。
 
-**验证状态**　CPU 离线回放和进程内模拟已通过。服务器推理与硬件指标待实机验证。
+**当前工作**　[用现有 grkv 容器做增量测试](docs/grkv-round.md)。普通 vLLM-Ascend 已能加载模型。第一轮在相同的 KV 预算下，对比均匀随机请求与 Amazon 复访顺序。新版短测脚本及 Graph 实际回放待操作员验证。
+
+![第一轮基线与待确认事项](docs/kv-baseline.png)
 
 [服务器首测与 SID 说明](docs/first-run.md)　[性能跟踪](docs/profiling.md)　[GitHub 与多窗口协作](docs/workflow.md)　[实验与人员分工](docs/team.md)　[模型精度与 GQA](docs/precision.md)　[参数文件](configs/reference.json)　[资源清单](configs/assets.lock.json)
 
-## 在服务器上运行 vLLM-GR
+## 后续阶段使用独立的 vLLM-GR 环境
 
 适用环境为装好驱动的 Linux ARM64 昇腾 A2 宿主机，具备 Docker Buildx。进入仓库根目录。首次检出时执行以下命令。
 
