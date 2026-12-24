@@ -2,7 +2,22 @@
 
 ## 新窗口先读
 
-每个窗口或工作树开始任务时，先读[难题 4 共享基线](project-context.md)，再读本次任务涉及的实现和[参考规格](spec.md)。请在交接时说明沿用哪组对照、只改变什么、哪些结论还缺实机证据。基线实现、数据用法或专家口径变化时，同步更新共享基线并链接证据。各专题的详细推导留在对应文档。
+每个窗口或工作树先核对 GitHub 的 `bench`，再读同一提交的文档和实际代码。以下命令只更新远端跟踪信息，不合并到工作区。
+
+```bash
+git status --short --branch
+git fetch origin bench
+git rev-parse HEAD origin/bench
+git diff --stat HEAD origin/bench
+```
+
+1. **读目标与现状。** 先读[共享基线](project-context.md)和[参考规格](spec.md)。若提交不同，可用 `git show origin/bench:docs/project-context.md` 查远端版本，保留本地工作。网络不可用时注明依据的本地提交。
+2. **对照代码。** 按任务读对应专题、配置和入口函数。以 Host 实验为例，连读[实验说明](host-kv.md)、[请求构造与调度](../scripts/grkv_round.py)和[缓存键与来源判定](../grbench/host_kv.py)。核对默认值、实际命令和观测字段。分支有差异时，可用 `git show origin/bench:scripts/grkv_round.py` 等查看远端实现。
+3. **留下增量。** 在交接里写清本轮沿用的基线、改变的变量和已有证据。若目标、上游方案、接入状态或实机结论变化，同步更新共享基线，保留指向专题、上游版本和脱敏结果的链接。缺实机证据的改动仍标为待验证。
+
+新克隆和独立工作树不会自动带上本机忽略的窗口指引。创建窗口时可直接用这句开场。
+
+> 请先按 docs/workflow.md 核对 GitHub bench，读 docs/project-context.md、相关规格和实现，再说明本任务从哪组基线往前走。
 
 ## 稳定分支和开发分支
 

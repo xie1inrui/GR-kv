@@ -4,13 +4,13 @@ Memory Management and KV Cache Compression for Generative Recommendation
 
 ## 生成式推荐的用户 KV 缓存与压缩
 
-**新窗口、开发者和评审先读 [难题 4 共享基线](docs/project-context.md)**。用一次用户复访说明哪些 KV 要搬、谁在等待、哪些计算可以重叠，以及 Amazon 回放离目标场景还有哪些差距。
+**新窗口、开发者和评审**　先[核对 GitHub 上的代码版本](docs/workflow.md#新窗口先读)，再读[难题 4 共享基线](docs/project-context.md)和对应实现。共享基线区分总体目标、业界已有能力、本项目进度和待验证的问题。
 
 这是 `bench` 分支的开发与测试指南。团队从 `bench` 创建任务分支，先合入 `bench`，实机结果通过复核后再发起 `bench → main` 的 Pull Request。服务器首次检出选择 `bench`，已有检出在工作区干净时执行 `git pull --ff-only origin bench`。
 
 首阶段以 **Qwen3-1.7B、每用户 1,000 个历史 token、22 GiB KV 池** 为基准。200 人是参考容量，Host 配对实验按块管理实际驻留。优先用一张独占 910B3，排队时可换 910B1。910B4 是参考环境。310P 与 910B 先做同容量、同精度对照，再决定哪些回归可以交给 310P。详见[硬件与迁移测试](docs/baseline.md)和[两张规格表](docs/spec.md)。
 
-**当前工作**　[Host KV 卸载与恢复基线](docs/host-kv.md)。在普通 vLLM-Ascend 的单卡容器中，对比相同 Amazon 请求打开与关闭原生 CPU 卸载的差异。单独检查从设备淘汰后的回读。脚本未做实机验证。
+**当前工作**　普通 vLLM-Ascend 单卡容器已接入原生 CPU 卸载，实机回读待验证。先做[受控复访](docs/host-kv.md#第一次执行)，再做 [Amazon 开关对照](docs/host-kv.md#amazon-配对短测)。了解[用户级预取与按需回读的区别](docs/host-kv.md#从一次复访理解用户级预取)。
 
 [第一阶段的请求分布对照](docs/grkv-round.md)保持原有入口。Host 对照使用稳定用户键，实际 HBM 由 22 GiB 的块池管理。
 
