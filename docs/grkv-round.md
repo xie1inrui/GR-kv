@@ -2,6 +2,8 @@
 
 使用已挂载项目的普通 vLLM-Ascend 容器 `grkv`。模型为原版 Qwen3-1.7B。桌面端准备脚本，服务器操作员负责测试。先看清第一轮的范围。
 
+本页描述未指定 `--host-gib` 的原始行为。评估 Host 卸载请使用[配对基线](host-kv.md)，其中 200 人 LRU 仅作对照，用户在离开 LRU 后仍保留相同的缓存盐。
+
 ![当前基线与待确认条件](kv-baseline.png)
 
 ## 第一轮只改用户访问顺序
@@ -34,7 +36,7 @@ docker exec -it -w /workspace/GR-kv grkv python3 scripts/grkv_round.py test g01 
 docker exec -it -w /workspace/GR-kv grkv python3 scripts/grkv_round.py test g01 --case amazon --synthetic-history --profile
 ```
 
-比较两组的 `logical_opportunity`、`any_prefix`、`tokens`、冷热时延与成功吞吐。前者是计划访问中逻辑上可能复用的比例，后两者来自引擎上报，均不能替代完整 HBM 驻留率。复制每组 `GRKV FEEDBACK BEGIN` 至 `GRKV FEEDBACK END` 之间的摘要即可。完整日志保留在 `runs/grkv-round/g01/`。每次测试创建独立子目录，摘要文件是 `run-*/feedback.txt`。重启服务请改用新名字，例如 `g02`。两个终端的名字始终保持一致。
+比较两组的 `logical_opportunity`、`any_cached`、`cached_tokens_all_tiers`、冷热时延与成功吞吐。前者是计划访问中逻辑上可能复用的比例，后两者来自引擎上报，均不能替代完整 HBM 驻留率。复制每组 `GRKV FEEDBACK BEGIN` 至 `GRKV FEEDBACK END` 之间的摘要即可。完整日志保留在 `runs/grkv-round/g01/`。每次测试创建独立子目录，摘要文件是 `run-*/feedback.txt`。重启服务请改用新名字，例如 `g02`。两个终端的名字始终保持一致。
 
 ## 单独运行及后续导出
 
@@ -60,7 +62,7 @@ docker exec -it -w /workspace/GR-kv grkv python3 scripts/grkv_round.py report g0
 1. 先用固定合成输入做 1、3、16 token 的首访与复访，每种 8 对。随后独立执行主测，不把这批诊断请求、预热或 Profiling 时间计入主测。
 2. 默认从 Video_Games 用种子 42 抽取 30,000 名候选用户，在最后 63,000 条排序事件中取前 2,100 条。窗口前的商品历史冻结，三段编号只代表商品身份，无语义训练。历史左侧以用户固定的合成 token 补到 1,000。没有窗口前历史的用户仅使用合成 token。摘要给出有历史的人数和真实商品编码贡献的 token 比例。
 3. 若已有匹配 Qwen tokenizer 的真实映射，可加 `--sid-map /workspace/GR-kv/your-map.json`，JSON 对象的键为 parent_asin，值为三个合法整数 token ID。未覆盖所用商品会报错。`--synthetic-history` 则只保留 Amazon 访问顺序。当前为普通贪心生成 3 token，不包含约束 Beam，也不评价推荐精度。
-4. 200 个逻辑复用键按计划到达顺序使用 LRU。驱逐后更换盐，旧物理页仍可能存在。若客户端有丢弃，逻辑机会率仍按原计划统计。`any_prefix` 按有任意前缀复用的成功请求数计算，`tokens` 按复用 token 数占成功请求总输入 token 数计算。完整用户到达时的 HBM 驻留率留空。
+4. 200 个逻辑复用键按计划到达顺序使用 LRU。驱逐后更换盐，旧物理页仍可能存在。若客户端有丢弃，逻辑机会率仍按原计划统计。`any_cached` 按有任意前缀复用的成功请求数计算，`cached_tokens_all_tiers` 按复用 token 数占成功请求总输入 token 数计算。完整用户到达时的 HBM 驻留率留空。
 5. 主测按 35 请求/秒持续 60 秒。`success` 吞吐只计窗口内完成，`within_100ms` 还要求本次客户端耗时不超过 100 ms。E2E 分位包含窗口后才完成的成功请求，超时与其他失败单列。窗口边界可能令恰好 35 次/秒发包的完成率略低于 35，需结合排空、积压与首尾两段时延判断。
 6. `Engine` 统计使用引擎 /metrics 的前后增量或约每秒采样的峰值，可能遗漏瞬时峰值。服务应没有其他客户端。`NA` 表示缺失或不适用。请求统计、Prometheus 统计和用户目录统计各自口径不同。
 7. `--profile` 使用单独的新命名空间重放同一序列前 5 秒，随后排空并调用停止采集接口。输出显示是否找到新文件，以及一个设备导出的累计耗时前五项。算子时间可能互相重叠，不能当作 E2E 各阶段占比。没有真实 Host KV 换入时，不能把任意 H2D 复制当成 KV 预取收益。

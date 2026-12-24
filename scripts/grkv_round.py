@@ -31,6 +31,7 @@ if ROOT.name == "scripts":
     ROOT = ROOT.parent
 sys.path.insert(0, str(ROOT))
 from scripts.assets import fetch, LOCK
+from grbench import host_kv
 from grbench.load import arrivals
 
 REFERENCE = json.loads((ROOT / "configs/reference.json").read_text())
@@ -64,6 +65,10 @@ def serve(args, folder):
     fetch("games", check_only=True)
     if not shutil.which("vllm"):
         raise SystemExit("vllm not found. Run inside the ordinary vLLM-Ascend container.")
+    transfer = None
+    if args.host_gib:
+        host_kv.check_memory(args.host_gib)
+        transfer = host_kv.connector(args.host_gib)
     folder.mkdir(parents=True, exist_ok=False)
     (folder / "profiling").mkdir()
     versions = {}
@@ -79,6 +84,8 @@ def serve(args, folder):
         raise SystemExit("Device check failed. See device-local.log.")
     help_text = subprocess.run(["vllm","serve","--help=all"], capture_output=True, text=True)
     optional_timing = "--enable-per-request-metrics" in help_text.stdout
+    if transfer and help_text.returncode == 0 and "--kv-transfer-config" not in help_text.stdout:
+        raise SystemExit("vLLM CLI lacks --kv-transfer-config. No fallback to a non-offloading server.")
     cmd = ["vllm","serve",str(model),"--served-model-name",MODEL,
            "--host","127.0.0.1","--port",str(args.port),"--tensor-parallel-size","1",
            "--dtype","bfloat16","--max-model-len","2048","--max-num-seqs",str(args.max_seqs),
@@ -87,6 +94,8 @@ def serve(args, folder):
            "--enable-prompt-tokens-details"]
     if args.eager:
         cmd += ["--enforce-eager"]
+    if transfer:
+        cmd += ["--kv-transfer-config", json.dumps(transfer)]
     if optional_timing:
         cmd += ["--enable-per-request-metrics"]
     if not args.without_profiler:
@@ -97,6 +106,9 @@ def serve(args, folder):
                     dtype_requested="bfloat16", prefix_caching_requested=not args.no_apc,
                     execution_requested="eager" if args.eager else "backend-default-graph-candidate",
                     graph_replay_verified=None, profiler_configured=not args.without_profiler,
+                    host_gib=args.host_gib, kv_transfer_config=transfer,
+                    history_key_policy="stable" if args.host_gib is not None else "rotate-at-cap",
+                    offload_module_sha256=sha(Path(host_kv.__file__)),
                     timing_requested=optional_timing, versions=versions,
                     script_sha256=sha(Path(__file__)), reference_sha256=sha(ROOT / "configs/reference.json"))
     save(folder/"server.json", settings)
@@ -143,7 +155,9 @@ def scrape(args, dest=None):
     except (ValueError, OSError, http.client.HTTPException):
         return data
     for line in text.splitlines():
-        if not line.startswith(("vllm:prefix_cache_","vllm:kv_cache_usage",
+        if not line.startswith(("vllm:prefix_cache_","vllm:kv_cache_usage","vllm:kv_offload_",
+                                "vllm:external_prefix_cache_","vllm:prompt_tokens_by_source_total",
+                                "vllm:prompt_tokens_cached_by_source_total",
                                 "vllm:num_preemptions","vllm:request_prefill_time",
                                 "vllm:request_decode_time","vllm:request_queue_time",
                                 "vllm:num_requests_","vllm:time_to_first_token")):
@@ -154,8 +168,9 @@ def scrape(args, dest=None):
                 value = float(m[2])
             except ValueError:
                 continue
-            if math.isfinite(value):
-                data[m[1]] = data.get(m[1],0)+value
+            name = host_kv.series_name(m[1], line)
+            if name and math.isfinite(value):
+                data[name] = data.get(name,0)+value
     if dest is not None:
         save(dest, data)
     return data
@@ -163,6 +178,8 @@ def scrape(args, dest=None):
 
 @contextmanager
 def collect_metrics(args,dest):
+    if args.host_gib is not None:
+        time.sleep(0.5)  # Keep warmup transfers outside the measured counter deltas.
     before = scrape(args, dest/"before.json")
     samples = [before]
     stop = threading.Event()
@@ -182,6 +199,8 @@ def collect_metrics(args,dest):
         stop.set()
         if before:
             worker.join(timeout=3)
+        if args.host_gib is not None:
+            time.sleep(0.5)  # Outside request timing. Pending copies can report later.
         after = scrape(args,dest/"after.json")
         samples.append(after)
 
@@ -219,7 +238,7 @@ def make_body(key, salt, output, history=()):
                       separators=(",", ":")).encode("ascii")
 
 
-def request(args, body, output, i, t0, due):
+def request(args, body, output, i, t0, due, *, capture_ids=False):
     start = time.perf_counter()
     record = dict(index=i, output=output, due_s=due, send_s=start-t0,
                   send_lag_ms=(start-t0-due)*1000)
@@ -230,6 +249,9 @@ def request(args, body, output, i, t0, due):
                 or len(data["choices"]) != 1 or data["choices"][0].get("finish_reason") == "error"):
             raise ValueError("unexpected_shape")
         timing = data.get("metrics") or {}
+        if capture_ids:
+            # Compare greedy output IDs in memory. Never persist prompt or output IDs.
+            record["ids"] = data["choices"][0].get("token_ids")
         cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
         record.update(status="ok", cached=cached if type(cached) is int and 0 <= cached <= HISTORY else None,
                       queue_ms=timing.get("queue_time_ms"), ttft_ms=timing.get("time_to_first_token_ms"),
@@ -249,6 +271,69 @@ def single(args, key, salt, output, i=0):
     if r["status"] != "ok":
         raise SystemExit("Serial request failed: " + r["status"] + ". Inspect server.log.")
     return r
+
+
+def restore_probe(args, dest):
+    """Check real eviction and restore separately from the timed workload.
+
+    One short-lived salt for A; all contenders are strangers. Do not reset, flush
+    or change a live user cache via a server development endpoint.
+    """
+    dest.mkdir()
+    enabled = bool(args.host_gib)
+    phases = {}
+    response_ids = []
+    sample = json.loads(make_body(USERS+100, secrets.token_urlsafe(32), args.output))
+    sample["return_token_ids"] = True
+    body = json.dumps(sample).encode()
+
+    def observed(name, before):
+        row = request(args, body, args.output, 0, time.perf_counter(), 0, capture_ids=True)
+        if row["status"] != "ok":
+            raise RuntimeError("Anchor request failed: " + row["status"])
+        response_ids.append(row.pop("ids", None))
+        # Some metrics are released on a subsequent scheduler tick.
+        for _ in range(12):
+            time.sleep(0.25)
+            after = scrape(args)
+            counters = host_kv.interval(before, after, HISTORY, enabled)
+            if counters["source_counts_match"] and (
+                not enabled or not counters["external_tokens"] or counters["load_bytes"]
+            ):
+                break
+        save(dest/(name+"-metrics.json"), after)
+        phases[name] = dict(counters, e2e_ms=row["e2e_ms"], cached=row.get("cached"))
+        return after
+
+    print("Restore probe, outside measurement: A, A, 256 distinct histories, A", flush=True)
+    # Prime the lazy transfer counters before measuring A. Separate histories.
+    for i in range(2):
+        single(args, USERS+20+i, secrets.token_urlsafe(32), args.output)
+    time.sleep(0.5)
+    before = scrape(args, dest/"before.json")
+    if not before:
+        raise RuntimeError("No /metrics to verify Host transfers")
+    first = observed("first", before)
+    observed("immediate", first)
+    time.sleep(0.5)
+    phases["write_window"] = host_kv.interval(
+        before, scrape(args, dest/"before-pressure.json"), 2*HISTORY, enabled)
+    # For the reference model, even 256 x 896 reusable tokens exceed the
+    # nominal 22 GiB KV pool. The last request's counters decide whether A
+    # was actually displaced. No time or hit figures below enter the 35 RPS run.
+    for i in range(256):
+        single(args, USERS+200+i, secrets.token_urlsafe(32), args.output)
+        if (i+1) % 64 == 0:
+            print(f"Restore probe: {i+1}/256 pressure requests", flush=True)
+    time.sleep(0.5)
+    prior = scrape(args, dest/"after-pressure.json")
+    observed("revisit", prior)
+    comparable = all(isinstance(ids,list) and len(ids)==args.output for ids in response_ids)
+    match = response_ids[0] == response_ids[1] == response_ids[2] if comparable else None
+    status = host_kv.verdict(phases, enabled)
+    result = dict(status=status, outputs_identical=match, pressure_requests=256, phases=phases)
+    save(dest/"result.json", result)
+    return result
 
 
 def stats(xs):
@@ -354,6 +439,8 @@ def workload(args, count):
 
 def prepare(args, keys, out, histories, encoding):
     events = list(arrivals(keys, CAP))
+    if args.host_gib is not None:
+        events = list(host_kv.stable_arrivals(events))
     if args.case in ("hot","mix"):
         for i in range(min(8,len(events))):
             key, salt, _ = events[i]
@@ -366,6 +453,8 @@ def prepare(args, keys, out, histories, encoding):
                 active_users=len(set(keys)), user_pool=USERS, requests=len(keys), rate=args.rate,
                 seconds=len(keys)/args.rate, input_tokens=HISTORY, output_tokens=args.output,
                 logical_limit=CAP, logical_opportunities=sum(hits),
+                host_gib=args.host_gib, logical_limit_is_shadow=args.host_gib is not None,
+                history_key_policy="stable" if args.host_gib is not None else "rotate-at-cap",
                 logical_opportunity_rate=sum(hits)/len(hits),
                 host_kv_preloaded=False, hot_user_preload=min(8,len(events)) if args.case in ("hot","mix") else 0,
                 generation="ordinary greedy, frozen histories, synthetic prefix padding, no Beam",
@@ -470,6 +559,10 @@ def window(args, dest, keys, histories, encoding, profile):
             rows = drive(args,dest,inputs)
     summary = aggregate(rows,inputs[2])
     summary["profiled"] = profile
+    if not profile and args.host_gib is not None:
+        summary["kv_sources"] = host_kv.interval(
+            read_json(dest/"before.json"), read_json(dest/"after.json"),
+            summary["success"] * HISTORY, bool(args.host_gib))
     save(dest/"summary.json",summary)
     return summary
 
@@ -596,6 +689,40 @@ def profile_lines(folder,out):
     return lines
 
 
+def proof_lines(proof):
+    if not proof:
+        return []
+    lines = [f"Separate probe | {proof['status']}  greedy_outputs_identical={proof.get('outputs_identical')}"]
+    if proof.get("phases"):
+        phases = proof["phases"]
+        lines.append("Probe MiB | A write D2H=" + mib(phases["write_window"]["store_bytes"])
+                     + "  A return H2D=" + mib(phases["revisit"]["load_bytes"]))
+        for name in ("first","immediate","revisit"):
+            r = phases[name]
+            lines.append(f"  {name} | HBM/Host/compute tokens="
+                         + "/".join(numeric(r[k],0) for k in ("device_tokens","external_tokens","computed_tokens"))
+                         + f"  E2E={numeric(r['e2e_ms'])} ms")
+    return lines
+
+
+def mib(count):
+    return numeric(count / 2**20) if count is not None else "NA"
+
+
+def host_lines(cfg, plan, summary, out):
+    if cfg.get("host_gib") is None:
+        return []
+    tiers = summary.get("kv_sources", {})
+    lines = [
+        f"Offload | Host={cfg['host_gib']} GiB  stable user keys  LRU-{plan['logical_limit']} shadow only",
+        f"Prompt source | HBM={pct(tiers.get('device_share'))}  Host={pct(tiers.get('host_share'))}  compute={pct(tiers.get('compute_share'))}  reconciled={tiers.get('source_counts_match')}",
+        f"Lookup tokens | HBM={numeric(tiers.get('device_lookup_tokens'),0)}  host={numeric(tiers.get('host_lookup_tokens'),0)}  external={numeric(tiers.get('external_lookup_tokens'),0)}",
+        f"Transfer MiB | D2H={mib(tiers.get('store_bytes'))}  H2D={mib(tiers.get('load_bytes'))}  allocation_failures={numeric(tiers.get('allocation_failures'),0)}",
+        f"Transfer cumulative s | D2H={numeric(tiers.get('store_seconds'),4)}  H2D={numeric(tiers.get('load_seconds'),4)}",
+    ]
+    return lines + proof_lines(read_json(out/"restore"/"result.json"))
+
+
 def feedback(folder,out):
     cfg=read_json(folder/"server.json")
     plan=read_json(out/"baseline/plan.json")
@@ -614,7 +741,7 @@ def feedback(folder,out):
         f"Graph | requested={cfg['execution_requested']}  log_mode={mode}  capture={capture}  replay=unverified",
         f"KV | requested={cfg['kv_budget_bytes']/2**30:g} GiB  capacity_tokens={tokens}  APC={cfg['prefix_caching_requested']}  max_seqs={cfg['max_seqs']}",
         f"Input | {plan['case']}  {plan['encoding']}  tokens={plan['input_tokens']} -> {plan['output_tokens']}  greedy/no Beam",
-        f"Users | pool={plan['user_pool']}  active={plan['active_users']}  limit={plan['logical_limit']} logical  preheated={plan['hot_user_preload']}",
+        f"Users | pool={plan['user_pool']}  active={plan['active_users']}  LRU={plan['logical_limit']}  preheated={plan['hot_user_preload']}",
         f"History | users_with_items={plan['histories_with_items']}  item_tokens={pct(plan['observed_item_token_fraction'])}  synthetic remainder",
         f"Plan | {plan['rate']} req/s x {plan['seconds']:g}s  requests={plan['requests']}  workers={plan['workers']}  order={plan['ordered_user_keys_sha256'][:12]}",
         f"LRU | planned revisits in cache={plan.get('logical_opportunities', 'NA')}/{plan['requests']}  capacity/pool={pct(plan['logical_limit']/plan['user_pool'])}",
@@ -633,7 +760,7 @@ def feedback(folder,out):
         f"From due ms | p50/p95/p99/max={percentiles(s['scheduled_e2e_ms'])}  over_limit={s['scheduled_over_limit']}",
         f"Trend | p50 first/last third={quant(s['first_third_ms'])}/{quant(s['last_third_ms'])}  send_lag p99={quant(s['send_lag_ms'],'p99')} ms",
         f"Server p50 ms | TTFT={quant(s['ttft_ms'])}  queue={quant(s['queue_ms'])}  mean_ITL={quant(s['mean_itl_ms'])}",
-        f"Reuse | logical_opportunity={pct(s['logical_opportunity_rate'])}  observed={observed}/{s['success']}  any_prefix={pct(s['any_prefix_rate'])}  tokens={pct(s['token_reuse'])}",
+        f"Reuse | logical_opportunity={pct(s['logical_opportunity_rate'])}  observed={observed}/{s['success']}  any_cached={pct(s['any_prefix_rate'])}  cached_tokens_all_tiers={pct(s['token_reuse'])}",
         "Cached tokens:count | "+(", ".join(f"{n}:{k}" for n,k in Counter(s['cached_histogram']).most_common(5)) or "NA"),
         f"E2E with/without reuse p50 ms | {quant(s['e2e_ms_with_reuse'])}/{quant(s['e2e_ms_no_reuse'])}  full_user_HBM=NA",
         f"E2E with/without reuse p99 ms | {quant(s['e2e_ms_with_reuse'],'p99')}/{quant(s['e2e_ms_no_reuse'],'p99')}",
@@ -641,6 +768,7 @@ def feedback(folder,out):
         f"Engine | peak_KV_pool_used={pct(g.get('kv_peak'))}  prefix_token_delta_ratio={pct(g.get('prefix_rate'))}",
         f"Engine avg ms | queue={numeric(g.get('queue_avg'))}  prefill={numeric(g.get('prefill_avg'))}  decode={numeric(g.get('decode_avg'))}  TTFT={numeric(g.get('ttft_avg'))}",
     ])
+    lines.extend(host_lines(cfg,plan,s,out))
     lines.extend(profile_lines(folder,out))
     lines.append("===== GRKV FEEDBACK END =====")
     text="\n".join(lines)
@@ -653,9 +781,11 @@ def ready(args,folder):
     if not cfg or (folder/"stopped").exists():
         raise SystemExit("Start this run with serve first. Use the same run name in both terminals.")
     args.port=cfg["port"]
+    args.host_gib=cfg.get("host_gib")
     if args.profile and not cfg["profiler_configured"]:
         raise SystemExit("Server did not enable --profiler-config.")
-    if cfg["script_sha256"]!=sha(Path(__file__)) or cfg["reference_sha256"]!=sha(ROOT/"configs/reference.json"):
+    if (cfg["script_sha256"]!=sha(Path(__file__)) or cfg["reference_sha256"]!=sha(ROOT/"configs/reference.json")
+            or cfg.get("offload_module_sha256")!=sha(Path(host_kv.__file__))):
         raise SystemExit("Script or configuration changed. Keep the same version in both terminals.")
     for _ in range(180):
         if (folder/"stopped").exists():
@@ -674,6 +804,8 @@ def ready(args,folder):
 
 def test(args,folder):
     cfg=ready(args,folder)
+    if args.verify_host and args.host_gib is None:
+        raise SystemExit("Restart with serve NAME --host-gib 32 or --host-gib 0 for the matched control.")
     out=folder/("run-"+args.case+"-"+secrets.token_hex(4))
     out.mkdir()
     print("Local results:",out,flush=True)
@@ -703,8 +835,36 @@ def test(args,folder):
     elif args.profile:
         status="skipped: baseline request errors; lower rate and retry"
     save(out/"profile-status.json",{"status":status})
+    if args.verify_host:
+        probe_dir = out/"restore"
+        if failed:
+            probe_dir.mkdir()
+            save(probe_dir/"result.json", {"status":"SKIPPED_AFTER_ERRORS"})
+        else:
+            try:
+                proof = restore_probe(args, probe_dir)
+                expected = "HOST_RESTORE_CONFIRMED" if args.host_gib else "CONTROL_RECOMPUTE"
+                failed = proof["status"] != expected or proof["outputs_identical"] is not True
+            except (OSError, ValueError, RuntimeError, SystemExit) as exc:
+                failed = True
+                print("Restore probe failed:",exc,flush=True)
+                if probe_dir.is_dir():
+                    save(probe_dir/"result.json", {"status":"PROBE_FAILED"})
     feedback(folder,out)
     return 1 if failed else 0
+
+
+def probe_only(args, folder):
+    ready(args, folder)
+    if args.host_gib is None:
+        raise SystemExit("Start with --host-gib 32 (or 0 for the control).")
+    out = folder/("probe-"+secrets.token_hex(4))
+    proof = restore_probe(args, out)
+    message = "\n".join(proof_lines(proof))
+    print(message, flush=True)
+    (out/"feedback.txt").write_text(message+"\n", encoding="utf-8")
+    expected = "HOST_RESTORE_CONFIRMED" if args.host_gib else "CONTROL_RECOMPUTE"
+    return int(proof["status"] != expected or proof["outputs_identical"] is not True)
 
 
 @contextmanager
@@ -748,8 +908,13 @@ def main():
     s.add_argument("--port",type=int,default=8000)
     s.add_argument("--max-seqs",type=int,default=8)
     s.add_argument("--eager",action="store_true")
+    s.add_argument("--host-gib",type=int,default=None,
+                   help="Stable user keys. 0 for device-only control, positive for CPUOffloadingSpec")
     s.add_argument("--no-apc",action="store_true")
     s.add_argument("--without-profiler",action="store_true")
+    probe=commands.add_parser("probe", help="Only check eviction, reuse and generated IDs")
+    probe.add_argument("name")
+    probe.set_defaults(profile=False, output=3, timeout=30)
     t=commands.add_parser("test",help="Short diagnostic, optionally followed by profiling")
     t.add_argument("name")
     t.add_argument("--case",choices=["amazon","uniform","hot","cold","mix"],default="amazon")
@@ -759,6 +924,8 @@ def main():
     t.add_argument("--output",type=int,choices=[1,3,16],default=3)
     t.add_argument("--timeout",type=int,default=15)
     t.add_argument("--profile",action="store_true")
+    t.add_argument("--verify-host",action="store_true",
+                   help="After the timed runs, check A/A/256 distinct prefixes/A and the tier counters")
     enc=t.add_mutually_exclusive_group()
     enc.add_argument("--synthetic-history",action="store_true",help="Amazon order only, synthetic history")
     enc.add_argument("--sid-map",type=Path,help="JSON object mapping parent_asin to three Qwen token IDs")
@@ -773,12 +940,16 @@ def main():
     if a.command=="serve":
         if not 1<=a.port<=65535 or a.max_seqs<1:
             p.error("Invalid port or sequence limit")
+        if a.host_gib is not None and (a.host_gib < 0 or a.no_apc):
+            p.error("Host comparison needs nonnegative --host-gib with prefix caching on")
         if folder.exists():
             p.error("Session exists. Use a fresh name for each server launch.")
         return serve(a,folder)
     with exclusive(folder):
         if a.command=="report":
             return report(a,folder)
+        if a.command=="probe":
+            return probe_only(a,folder)
         if not (1<=a.rate<=100 and 5<=a.seconds<=120 and 1<=a.workers<=128
                 and 1<=a.timeout<=300 and a.rate*a.seconds>=8):
             p.error("Expected 1-100 req/s, 5-120 s, 1-128 workers, 1-300 s timeout and at least 8 requests")

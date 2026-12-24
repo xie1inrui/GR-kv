@@ -8,7 +8,9 @@ Memory Management and KV Cache Compression for Generative Recommendation
 
 首阶段以 **Qwen3-1.7B、每用户 1,000 个历史 token、22 GiB KV 池、最多 200 个驻留用户** 为基准。优先用一张独占 910B3，排队时可换 910B1。910B4 是参考环境。310P 与 910B 先做同容量、同精度对照，再决定哪些回归可以交给 310P。详见[硬件与迁移测试](docs/baseline.md)和[两张规格表](docs/spec.md)。
 
-**当前工作**　[用现有 grkv 容器做增量测试](docs/grkv-round.md)。普通 vLLM-Ascend 已能加载模型。第一轮在相同的 KV 预算下，对比均匀随机请求与 Amazon 复访顺序。新版短测脚本及 Graph 实际回放待操作员验证。
+**当前工作**　[Host KV 卸载与恢复基线](docs/host-kv.md)。在普通 vLLM-Ascend 的单卡容器中，对比相同 Amazon 请求打开与关闭原生 CPU 卸载的差异。单独检查从设备淘汰后的回读。脚本未做实机验证。
+
+[第一阶段的请求分布对照](docs/grkv-round.md)保持原有入口。Host 对照使用稳定用户键，实际 HBM 由 22 GiB 的块池管理。
 
 ![第一轮基线与待确认事项](docs/kv-baseline.png)
 
