@@ -12,6 +12,8 @@ Memory Management and KV Cache Compression for Generative Recommendation
 
 **当前工作**　[OneRec 首轮实机分析](docs/onerec-results.md)记录了一次过载运行。计划 35 请求/秒，窗口内完成 23.66 请求/秒，实际发出请求的 HBM 完整前缀块复用率为 34.21%。有 Host 回读证据，独立一致性检查与净收益待验证。另见[复现命令](docs/onerec-round.md)和[按需回读原理](docs/host-kv.md#从一次复访理解用户级预取)。
 
+**新实验**　专家允许全池预热。[首访复核、回读与重算对照、全池缩比实验](docs/full-prefill.md)提供只读复核命令和下一轮测量方法。缩比保持容量比例，吞吐与正式参考环境分开报告。
+
 [第一阶段的请求分布对照](docs/grkv-round.md)保持原有入口。Host 对照使用稳定用户键，实际 HBM 由 22 GiB 的块池管理。
 
 <details>

@@ -44,6 +44,30 @@ POOL_BYTES = int(S["kv_pool_gib"] * (1024 ** 3))
 USERS = S["user_pool"]
 CAP = S["resident_users"]
 ANCHOR_COUNT = S["target_requests_per_s"] * S["duration_s"]
+DIVISORS = (1, 5, 10)
+CYCLE_USERS = 256
+GEOMETRY = REFERENCE["model"]
+KV_BYTES_PER_TOKEN = (2 * GEOMETRY["num_hidden_layers"] * GEOMETRY["num_key_value_heads"]
+                      * GEOMETRY["head_dim"] * 2)
+
+
+def prefix_bytes(block_size):
+    return ((HISTORY - 1) // block_size) * block_size * KV_BYTES_PER_TOKEN
+
+
+def capacity(block_size):
+    limits = host_kv.memory_headroom()
+    for name, amount in limits.items():
+        print(f"{name} headroom: {amount:.1f} GiB")
+    print(f"Visible minimum: {min(limits.values()):.1f} GiB. Check team quota and pinned memory separately.")
+    print(f"BF16, {HISTORY} tokens, {block_size} tokens/block. Estimates only; no allocation.")
+    for divisor in DIVISORS:
+        users = USERS // divisor
+        print(f"1/{divisor} users={users} shadow_LRU={CAP//divisor} "
+              f"device_KV={POOL_BYTES/divisor/host_kv.GIB:g} GiB  "
+              f"Host_complete_prefixes={users*prefix_bytes(block_size)/host_kv.GIB:.2f} GiB  "
+              f"Host_raw_histories={users*HISTORY*KV_BYTES_PER_TOKEN/host_kv.GIB:.2f} GiB")
+    return 0
 
 
 def save(path, data):
@@ -71,7 +95,10 @@ def serve(args, folder):
     rec = local_onerec() if args.model == "onerec" else None
     model = rec.path if rec else fetch("qwen17", check_only=True)
     alias = "onerec17" if rec else MODEL
+    pool_bytes = POOL_BYTES // args.scale_divisor
     print(f"Local model: {model}  served as {alias}", flush=True)
+    print(f"Scale 1/{args.scale_divisor}: device KV budget {pool_bytes / host_kv.GIB:g} GiB, "
+          f"Amazon pool {USERS // args.scale_divisor}, shadow LRU {CAP // args.scale_divisor}", flush=True)
     if rec:
         print(f"OneRec SID vocab a/b/c: {list(map(len, rec.ids))}, "
               f"{len(rec.weights)} safetensors files. Greedy systems test, no Beam.", flush=True)
@@ -102,7 +129,7 @@ def serve(args, folder):
     cmd = ["vllm","serve",str(model),"--served-model-name",alias,
            "--host","127.0.0.1","--port",str(args.port),"--tensor-parallel-size","1",
            "--dtype","bfloat16","--max-model-len","2048","--max-num-seqs",str(args.max_seqs),
-           "--kv-cache-memory-bytes",str(POOL_BYTES),
+           "--kv-cache-memory-bytes",str(pool_bytes),
            "--no-enable-prefix-caching" if args.no_apc else "--enable-prefix-caching",
            "--enable-prompt-tokens-details"]
     if args.block_size is not None:
@@ -122,7 +149,8 @@ def serve(args, folder):
                     weight_sizes=rec.weights if rec else None,
                     block_size_requested=args.block_size,
                     onerec_module_sha256=sha(Path(onerec.__file__)),
-                    port=args.port, max_seqs=args.max_seqs, kv_budget_bytes=POOL_BYTES,
+                    port=args.port, max_seqs=args.max_seqs, kv_budget_bytes=pool_bytes,
+                    scale_divisor=args.scale_divisor,
                     dtype_requested="bfloat16", prefix_caching_requested=not args.no_apc,
                     execution_requested="eager" if args.eager else "backend-default-graph-candidate",
                     graph_replay_verified=None, profiler_configured=not args.without_profiler,
@@ -419,9 +447,15 @@ def sid_mapping(path, rec):
 
 
 def workload(args, count):
+    if args.case == "cycle":
+        # Deterministic reuse distance, same synthetic inputs in the Host and recompute arms.
+        args.prefill_keys = list(range(CYCLE_USERS))
+        return [i % CYCLE_USERS for i in range(count)], {}, "synthetic-cycle"
     if args.case == "uniform":
         rng = random.Random(SEED)
-        return [rng.randrange(USERS) for _ in range(count)], {}, "synthetic"
+        if args.prefill_all:
+            args.prefill_keys = list(range(args.users))
+        return [rng.randrange(args.users) for _ in range(count)], {}, "synthetic"
     if args.case == "cold":
         return list(range(count)), {}, "synthetic"
     if args.case == "hot":
@@ -446,13 +480,24 @@ def workload(args, count):
         raise ValueError("Insufficient ordered Amazon events")
     events.sort()
     split = len(events)-ANCHOR_COUNT
-    keys = [row[2] for row in events[split:split+count]]
-    if args.prefill_users:
+    # Keep the original 30k pool's time boundary and ordinal vocabulary. Downscale
+    # by membership in a seeded subpool, never by observed popularity or future use.
+    keys = [row[2] for row in events[split:] if row[2] < args.users][:count]
+    if len(keys) < count:
+        raise ValueError("Scaled window too short. Reduce rate or duration; events will not be repeated.")
+    if args.prefill_users or args.prefill_all:
         # Only the past is visible. Replay distinct prior users from oldest to newest.
-        recent = list(dict.fromkeys(row[2] for row in reversed(events[:split])))
+        recent = list(dict.fromkeys(row[2] for row in reversed(events[:split]) if row[2] < args.users))
         if len(recent) < args.prefill_users:
             raise ValueError("Not enough distinct pre-window users for the requested prefill")
-        args.prefill_keys = recent[:args.prefill_users][::-1]
+        if args.prefill_all:
+            # A user with no past event still has the same deterministic padded
+            # prompt during inference. Put these histories first, without peeking.
+            unseen = sorted(set(range(args.users)).difference(recent))
+            args.prefill_keys = unseen + recent[::-1]
+            args.no_prior_users = len(unseen)
+        else:
+            args.prefill_keys = recent[:args.prefill_users][::-1]
     if args.synthetic_history:
         return keys, {}, "synthetic"
     mapping = sid_mapping(args.sid_map, args.rec)
@@ -486,7 +531,7 @@ def prefill(args, out, warm, histories):
     """Use exactly the same complete prompt and cache salt as the later replay."""
     if not warm:
         return
-    print(f"Prefill before measurement: {len(warm)} prior Amazon users, one output each.", flush=True)
+    print(f"Prefill before measurement: {len(warm)} distinct users, one output each.", flush=True)
     time.sleep(0.5)
     before = scrape(args, out/"prefill-before.json")
     start = time.perf_counter()
@@ -498,13 +543,16 @@ def prefill(args, out, warm, histories):
     time.sleep(0.5)
     after = scrape(args, out/"prefill-after.json")
     counters = host_kv.interval(before, after, len(warm)*HISTORY, bool(args.host_gib))
-    save(out/"prefill.json", dict(users=len(warm), seconds=elapsed, sources=counters))
+    block_size = after.get("block_size", args.block_size)
+    payload = len(warm) * prefix_bytes(block_size) if block_size and block_size > 0 else None
+    save(out/"prefill.json", dict(users=len(warm), seconds=elapsed, sources=counters,
+                                  expected_prefix_bytes=payload, no_prior_users=args.no_prior_users))
     print(f"Prefill finished, observed D2H={mib(counters['store_bytes'])} MiB.", flush=True)
 
 
 def prepare(args, keys, out, histories, encoding, profile):
     warm = [] if profile else args.prefill_keys
-    events = list(arrivals(warm + keys, CAP))
+    events = list(arrivals(warm + keys, args.logical_limit))
     if args.host_gib is not None:
         # A separate profiling tail can read the same cache without replaying future users.
         events = list(host_kv.stable_arrivals(events, args.salts if args.prefill_keys else None))
@@ -520,9 +568,10 @@ def prepare(args, keys, out, histories, encoding, profile):
     hits = [None if continued else hit for _,_,hit in events]
     observed_ids = sum(len(histories.get(k,())) for k in keys)
     plan = dict(case=args.case, ordered_user_keys_sha256=hashlib.sha256(json.dumps(keys).encode()).hexdigest(),
-                active_users=len(set(keys)), user_pool=USERS, requests=len(keys), rate=args.rate,
+                active_users=len(set(keys)), user_pool=args.users, requests=len(keys), rate=args.rate,
+                scale_divisor=args.scale_divisor, all_users_prefilled=len(warm)==args.users,
                 seconds=len(keys)/args.rate, input_tokens=HISTORY, output_tokens=args.output,
-                logical_limit=CAP, logical_opportunities=None if continued else sum(hits),
+                logical_limit=args.logical_limit, logical_opportunities=None if continued else sum(hits),
                 host_gib=args.host_gib, logical_limit_is_shadow=args.host_gib is not None,
                 history_key_policy="stable" if args.host_gib is not None else "rotate-at-cap",
                 logical_opportunity_rate=None if continued else sum(hits)/len(hits),
@@ -618,6 +667,33 @@ def aggregate(rows, plan):
     return out
 
 
+def visits(rows, keys, prefilled):
+    """Describe sends, not the planned sequence or a scheduler's processing order."""
+    seen = set()
+    warmed = set(prefilled)
+    counts = Counter()
+    for row in sorted((r for r in rows if "send_s" in r), key=lambda r: r["send_s"]):
+        user = keys[row["index"]]
+        tag = "repeat" if user in seen else ("first_warm" if user in warmed else "first_other")
+        seen.add(user)
+        counts[tag] += 1
+        if row["status"] == "ok" and row["cached"] is not None:
+            counts["observed"] += 1
+            if row["cached"] == 0:
+                counts["zero_prefix"] += 1
+                counts["zero_" + tag] += 1
+    return dict(counts)
+
+
+def visit_lines(counts):
+    v = Counter(counts)
+    return [
+        f"Sent visits | first_preheated={v['first_warm']}  first_unheated={v['first_other']}  repeat={v['repeat']}",
+        f"No prefix (all tiers) | zero={v['zero_prefix']}/{v['observed']} observed  "
+        f"first_preheated={v['zero_first_warm']}  first_unheated={v['zero_first_other']}  repeat={v['zero_repeat']}",
+    ]
+
+
 def window(args, dest, keys, histories, encoding, profile):
     dest.mkdir()
     inputs = prepare(args,keys,dest,histories,encoding,profile)
@@ -636,6 +712,8 @@ def window(args, dest, keys, histories, encoding, profile):
             rows = drive(args,dest,inputs)
     summary = aggregate(rows,inputs[2])
     summary["profiled"] = profile
+    if not profile and args.case in ("amazon", "cycle", "uniform"):
+        summary["visits"] = visits(rows, keys, args.prefill_keys)
     if args.host_gib is not None:
         before, after = read_json(dest/"before.json"), read_json(dest/"after.json")
         summary["kv_sources"] = host_kv.interval(before, after, summary["success"] * HISTORY,
@@ -812,6 +890,20 @@ def host_lines(cfg, plan, summary, out):
         lines.insert(0, f"Prefill excluded | users={warm['users']}  overlapping_users={plan['prefill_overlap_users']}  "
                      f"order={plan['prefill_order_sha256'][:12]}  D2H={mib(warm['sources']['store_bytes'])} MiB  "
                      f"elapsed={warm['seconds']:.1f}s")
+        if plan.get("all_users_prefilled"):
+            lines.insert(1, f"Full prefill | prefix_payload={mib(warm.get('expected_prefix_bytes'))} MiB  "
+                         f"no_prior_history={numeric(warm.get('no_prior_users'),0)}  "
+                         "residency=unverified")
+    if plan["case"] == "cycle":
+        kind = "UNCONFIRMED"
+        if (not summary["failures"] and summary["success"] == plan["requests"]
+                and blocks.get("eligible") and blocks.get("device_hits") == 0):
+            if (cfg["host_gib"] and blocks["host_hits"] == blocks["eligible"]
+                    and (tiers["load_bytes"] or 0) > 0):
+                kind = "HOST_RESTORE"
+            elif cfg["host_gib"] == 0 and blocks["recomputed"] == blocks["eligible"]:
+                kind = "RECOMPUTE"
+        lines.append(f"Cycle | observed_path={kind}  check E2E, queue and peak_inflight")
     return lines + proof_lines(read_json(out/"restore"/"result.json"))
 
 
@@ -833,7 +925,7 @@ def feedback(folder,out):
         f"Graph | requested={cfg['execution_requested']}  log_mode={mode}  capture={capture}  replay=unverified",
         f"KV | requested={cfg['kv_budget_bytes']/2**30:g} GiB  capacity_tokens={tokens}  APC={cfg['prefix_caching_requested']}  max_seqs={cfg['max_seqs']}",
         f"Input | {plan['case']}  {plan['encoding']}  tokens={plan['input_tokens']} -> {plan['output_tokens']}  greedy/no Beam",
-        f"Users | pool={plan['user_pool']}  active={plan['active_users']}  LRU={plan['logical_limit']}  preheated={plan['hot_user_preload']}",
+        f"Users | pool={plan['user_pool']}  planned_active={plan['active_users']}  LRU={plan['logical_limit']}  preheated={plan['hot_user_preload']}",
         f"History | users_with_items={plan['histories_with_items']}  item_tokens={pct(plan['observed_item_token_fraction'])}  excludes padding and markers",
         f"Plan | {plan['rate']} req/s x {plan['seconds']:g}s  requests={plan['requests']}  workers={plan['workers']}  order={plan['ordered_user_keys_sha256'][:12]}",
         f"LRU | planned revisits in cache={plan.get('logical_opportunities', 'NA')}/{plan['requests']}  capacity/pool={pct(plan['logical_limit']/plan['user_pool'])}",
@@ -861,6 +953,8 @@ def feedback(folder,out):
         f"Engine avg ms | queue={numeric(g.get('queue_avg'))}  prefill={numeric(g.get('prefill_avg'))}  decode={numeric(g.get('decode_avg'))}  TTFT={numeric(g.get('ttft_avg'))}",
     ])
     lines.extend(host_lines(cfg,plan,s,out))
+    if "visits" in s:
+        lines.extend(visit_lines(s["visits"]))
     lines.extend(profile_lines(folder,out))
     lines.append("===== GRKV FEEDBACK END =====")
     text="\n".join(lines)
@@ -876,6 +970,10 @@ def ready(args,folder):
     args.host_gib=cfg.get("host_gib")
     args.alias=cfg["model"]
     args.block_size=cfg.get("block_size_requested")
+    args.scale_divisor=cfg.get("scale_divisor",1)
+    args.users=USERS // args.scale_divisor
+    args.logical_limit=CAP // args.scale_divisor
+    args.no_prior_users=None
     args.prefill_keys=[]
     args.salts={}
     if args.profile and not cfg["profiler_configured"]:
@@ -907,13 +1005,27 @@ def test(args,folder):
     cfg=ready(args,folder)
     if args.verify_host and args.host_gib is None:
         raise SystemExit("Restart with serve NAME --host-gib 32 or --host-gib 0 for the matched control.")
-    if args.prefill_users and args.host_gib is None:
-        raise SystemExit("Amazon prefill needs stable keys. Specify --host-gib 32 or --host-gib 0 on serve.")
+    warm_requested = args.prefill_users or args.prefill_all or args.case == "cycle"
+    if warm_requested and args.host_gib is None:
+        raise SystemExit("Prefill needs stable keys. Specify --host-gib explicitly on serve.")
+    if args.prefill_users > args.users:
+        raise SystemExit("More prefill users than users in this scaled pool.")
+    if args.case == "cycle":
+        if args.scale_divisor != 1 or args.block_size != 128:
+            raise SystemExit("Cycle requires original 22 GiB budget and --block-size 128.")
+        args.users = CYCLE_USERS
+    if args.case == "cold" and args.seconds*args.rate > args.users:
+        raise SystemExit("Cold requests exceed this scaled user pool.")
+    if args.host_gib and warm_requested and args.block_size:
+        needed = (args.prefill_users or args.users) * prefix_bytes(args.block_size) / host_kv.GIB
+        print(f"Warm prefixes: {needed:.2f} GiB payload vs Host {args.host_gib} GiB.", flush=True)
+        if needed > args.host_gib:
+            print("Host cannot retain all prefixes. Expect evictions during prefill.", flush=True)
     out=folder/("run-"+args.case+"-"+secrets.token_hex(4))
     out.mkdir()
     print("Local results:",out,flush=True)
     count=args.seconds*args.rate
-    tail=5*args.rate if args.profile and args.prefill_users else 0
+    tail=5*args.rate if args.profile and warm_requested else 0
     keys,histories,encoding=workload(args,count+tail)
     print("Serial warmup and paired requests: output lengths 1, 3, 16",flush=True)
     pairs=diagnostics(args,out)
@@ -989,6 +1101,43 @@ def exclusive(folder):
         yield
 
 
+def review_visits(baseline):
+    """Join prior Amazon log indices to the verified order, without loading a model."""
+    plan = read_json(baseline/"plan.json")
+    summary = read_json(baseline/"summary.json")
+    if (plan.get("case") != "amazon" or plan.get("history_key_policy") != "stable"
+            or plan.get("data_sha256") != LOCK["games"]["files"]["Video_Games.csv.gz"]["sha256"]):
+        raise SystemExit("Expected a stable-key Amazon run using the same locked dataset.")
+    full = plan.get("all_users_prefilled", False)
+    query = argparse.Namespace(case="amazon", users=plan["user_pool"], prefill_all=full,
+                               prefill_users=0 if full else plan["hot_user_preload"],
+                               prefill_keys=[], synthetic_history=True)
+    keys, _, _ = workload(query, plan["requests"])
+    warm = query.prefill_keys
+    def digest(seq):
+        return hashlib.sha256(json.dumps(seq).encode()).hexdigest()
+    if (digest(keys) != plan["ordered_user_keys_sha256"]
+            or (digest(warm) if warm else None) != plan.get("prefill_order_sha256")):
+        raise SystemExit("Trace or warmup order differs from the saved plan. No attribution.")
+    with (baseline/"requests.jsonl").open(encoding="utf-8") as stream:
+        rows = [json.loads(line) for line in stream]
+    if (sorted(row["index"] for row in rows) != list(range(len(keys)))
+            or sum("send_s" in row for row in rows) != summary["sent"]
+            or sum(row["status"] == "ok" for row in rows) != summary["success"]):
+        raise SystemExit("Incomplete request log. No attribution.")
+    counts = Counter(visits(rows, keys, warm))
+    if (counts["observed"] != summary["cached_observations"]
+            or counts["zero_prefix"] != summary["cached_histogram"].get("0", 0)):
+        raise SystemExit("Per-request prefix observations differ from the saved summary.")
+    print(f"Verified order | planned={len(keys)} sent={summary['sent']} "
+          f"distinct_sent={counts['first_warm'] + counts['first_other']} preheated={len(warm)}")
+    print(*visit_lines(counts), sep="\n")
+    if counts["observed"] == summary["sent"]:
+        print(f"Any prefix (all tiers) | first_preheated={counts['first_warm'] - counts['zero_first_warm']} "
+              f"first_unheated={counts['first_other'] - counts['zero_first_other']} "
+              f"repeat={counts['repeat'] - counts['zero_repeat']}")
+
+
 def report(args,folder):
     candidates=[p.parent.parent for p in folder.glob("run-*/baseline/summary.json")]
     if args.run:
@@ -996,6 +1145,8 @@ def report(args,folder):
     if not candidates:
         raise SystemExit("No completed baseline found under this session.")
     out=max(candidates,key=lambda p:(p/"baseline/summary.json").stat().st_mtime_ns)
+    if args.visits_only:
+        return review_visits(out/"baseline")
     if args.analyse:
         files=new_profiler_files(folder,out)
         roots=[p for p in files if p.is_dir() and p.name.endswith("ascend_pt")]
@@ -1013,12 +1164,16 @@ def report(args,folder):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     commands=p.add_subparsers(dest="command",required=True)
+    c=commands.add_parser("capacity",help="Read Host headroom and estimate full-prefix bytes without allocation")
+    c.add_argument("--block-size",type=int,choices=[16,32,64,128],default=128)
     s=commands.add_parser("serve",help="Start ordinary vLLM-Ascend inside the single-card container")
     s.add_argument("name")
     s.add_argument("--model",choices=["qwen17","onerec"],default="qwen17",
                    help="onerec selects the local models/OneRec-1.7B snapshot, with no Qwen fallback")
     s.add_argument("--block-size",type=int,choices=[16,32,64,128],
                    help="Request device block size, prefer the runtime metric for reporting")
+    s.add_argument("--scale-divisor",type=int,choices=DIVISORS,default=1,
+                   help="Divide the 30k user pool, shadow LRU and device KV bytes together")
     s.add_argument("--port",type=int,default=8000)
     s.add_argument("--max-seqs",type=int,default=8)
     s.add_argument("--eager",action="store_true")
@@ -1031,11 +1186,14 @@ def main():
     probe.set_defaults(profile=False, output=3, timeout=30)
     t=commands.add_parser("test",help="Short diagnostic, optionally followed by profiling")
     t.add_argument("name")
-    t.add_argument("--case",choices=["amazon","uniform","hot","cold","mix"],default="amazon")
+    t.add_argument("--case",choices=["amazon","uniform","hot","cold","mix","cycle"],default="amazon")
     t.add_argument("--rate",type=int,default=S["target_requests_per_s"])
     t.add_argument("--seconds",type=int,default=60)
-    t.add_argument("--prefill-users",type=int,default=0,
+    warm=t.add_mutually_exclusive_group()
+    warm.add_argument("--prefill-users",type=int,default=0,
                    help="Before timing, prefill N distinct recent users from before the Amazon window")
+    warm.add_argument("--prefill-all",action="store_true",
+                      help="Compute each Amazon or uniform user's history once before measuring")
     t.add_argument("--workers",type=int,default=64)
     t.add_argument("--output",type=int,choices=[1,3,16],default=3)
     t.add_argument("--timeout",type=int,default=15)
@@ -1048,11 +1206,17 @@ def main():
     r=commands.add_parser("report",help="Reprint saved feedback without new inference")
     r.add_argument("name")
     r.add_argument("--run",help="Specific run directory name within the session; default newest")
-    r.add_argument("--analyse",action="store_true",help="Request local torch-npu trace export for this run")
+    review=r.add_mutually_exclusive_group()
+    review.add_argument("--analyse",action="store_true",help="Request local torch-npu trace export for this run")
+    review.add_argument("--visits-only",action="store_true",help="Read a saved Amazon log and attribute zero prefix reuse by visit")
     a=p.parse_args()
+    if a.command=="capacity":
+        return capacity(a.block_size)
     if not re.fullmatch("[a-zA-Z0-9_-]{1,48}",a.name):
         p.error("Use a new alphanumeric run name")
     folder=ROOT/"runs"/"grkv-round"/a.name
+    if a.command=="report" and a.visits_only:
+        return report(a,folder)
     if a.command=="serve":
         if not 1<=a.port<=65535 or a.max_seqs<1:
             p.error("Invalid port or sequence limit")
@@ -1071,6 +1235,8 @@ def main():
             p.error("Expected 1-100 req/s, 5-120 s, 1-128 workers, 1-300 s timeout and at least 8 requests")
         if a.case!="amazon" and (a.sid_map or a.synthetic_history):
             p.error("Only --case amazon supports item histories")
+        if a.prefill_all and a.case not in ("amazon","uniform"):
+            p.error("--prefill-all is for amazon or uniform; cycle already prefills its 256 users")
         if not 0<=a.prefill_users<=USERS or (a.prefill_users and a.case!="amazon"):
             p.error("Use --prefill-users only with Amazon and within the user pool")
         return test(a,folder)

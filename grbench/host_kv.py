@@ -24,12 +24,14 @@ def connector(host_gib):
     }
 
 
-def check_memory(host_gib):
-    """Conservative best-effort preflight. The host allocation can be pinned."""
-    limits = []
+def memory_headroom():
+    """Read-only snapshot of the host and visible container limits, in GiB."""
+    limits = {}
     try:
         lines = Path("/proc/meminfo").read_text().splitlines()
-        limits += [int(s.split()[1])*1024 for s in lines if s.startswith("MemAvailable:")]
+        for line in lines:
+            if line.startswith("MemAvailable:"):
+                limits["MemAvailable"] = int(line.split()[1]) / 1024**2
     except (OSError, ValueError):
         pass
     for root, maximum, current in [
@@ -40,12 +42,17 @@ def check_memory(host_gib):
             limit = int((Path(root)/maximum).read_text().strip())
             used = int((Path(root)/current).read_text().strip())
             if limit < 1 << 60:
-                limits.append(max(0, limit-used))
+                limits[maximum] = max(0, limit-used) / GIB
         except (OSError, ValueError):
             continue
     if not limits:
         raise SystemExit("Cannot determine host memory headroom. Check /proc and cgroup mounts.")
-    available = min(limits)/GIB
+    return limits
+
+
+def check_memory(host_gib):
+    """Conservative best-effort preflight. The host allocation can be pinned."""
+    available = min(memory_headroom().values())
     print(f"Host KV: {host_gib} GiB requested, estimated host/cgroup headroom {available:.1f} GiB",
           flush=True)
     if available < host_gib + 8:
