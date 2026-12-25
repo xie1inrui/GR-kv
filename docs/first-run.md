@@ -2,6 +2,18 @@
 
 现有普通 vLLM-Ascend 容器 `grkv` 使用[Host 配对实验](host-kv.md)。本文的 Beam 和服务启动参数仅用于独立的 vLLM-GR 环境。不同阶段的范围见[共享基线](project-context.md)。
 
+## OneRec 与 910B 版本对照
+
+[OpenOneRec 官方说明](https://github.com/Kuaishou-OneRec/OpenOneRec)将 OneRec-1.7B 的骨干列为 Qwen3-1.7B。[vLLM-GR 的模型说明](https://github.com/vllm-project/vllm-gr/blob/v0.34.0/docs/models/onerec.md)和 [A2 模型测试](https://github.com/vllm-project/vllm-gr/blob/v0.34.0/tests/ascend/test_onerec_model.py)覆盖该推荐权重。其他 Qwen 微调权重需单独验证模型结构、词表、历史模板和解码限制。
+
+| 环境 | 运行方式 | 验证范围 |
+| --- | --- | --- |
+| [vLLM-GR v0.34.0 官方 A2 组合](https://github.com/vllm-project/vllm-gr/blob/v0.34.0/docs/getting_started/installation/npu.md) | Linux ARM64、910B、兼容 CANN 9.3.0 的驱动，vLLM 0.34.0、vLLM-Ascend 0.34.0rc1 和匹配的 GR 算子 | [OneRec 快速示例](https://github.com/vllm-project/vllm-gr/blob/v0.34.0/docs/getting_started/quickstart.md#ascend)用 Eager、宽度 128、3 步 Beam。示例跑通不能证明 Graph、并发 Host 卸载或 Amazon 精度 |
+| [本仓库镜像脚本](../scripts/prepare.sh)固定的 [4aaaaeca](https://github.com/vllm-project/vllm-gr/blob/4aaaaeca81d05def8962e1ac951f78291eb24efe/docs/getting_started/installation/npu.md) | 原生 GR Ascend 插件，vLLM 0.36.0rc0，独立镜像 | 本文下方脚本走此路线，不能直接套用 v0.34.0 的安装步骤 |
+| 现有 `grkv` 容器 | 普通 vLLM-Ascend 开发版，未安装 GR | 原始 Qwen3-1.7B 做缓存和时延测试。保留该容器，GR 在独立环境准备 |
+
+OneRec 自带推荐语义与词表。用于 Amazon 的有效推荐评测还需要相匹配的商品 SID、映射、推荐权重和候选库。只替换模型路径无法完成这一步。
+
 ## 先区分两种问题
 
 这次先测在固定用户历史和访问顺序下，vLLM-GR 的原生前缀缓存可以复用多少计算，复访能省多少时间。**在服务器执行推理，Mac 只负责写代码和读报告。** 首次无需在 Mac 下载权重或重跑公开集。

@@ -2,7 +2,7 @@
 
 第一轮只加一项能力，即同机 NPU 与 CPU 内存之间的 KV 双向传输。使用现有单卡 `grkv` 容器、Qwen3-1.7B BF16 和未压缩的 KV。暂不引入 SSD、独立 Embedding Cache、真实 SID 或 Beam。以下命令供服务器操作员执行，尚无本项目实机结论。
 
-先读[难题 4 共享基线](project-context.md)中的 1,000 token 例子。上机时可直接看[测试选择](#现在能做哪些测试)与[第一轮命令](#第一次执行)。
+先读[难题 4 共享基线](project-context.md)中的 1,000 token 例子。需要一次拿到多项指标时，完成[上机检查](#第一次执行)后直接做 [Amazon 商品历史短测](#amazon-商品历史短测)。只查回读链路可单独用 `probe`。
 
 ## 为什么选这个实现
 
@@ -103,6 +103,39 @@ docker exec -it -w /workspace/GR-kv grkv python3 scripts/grkv_round.py probe hos
 先回传结尾从 `Separate probe` 到 `revisit` 的 5 行。同时出现 `HOST_RESTORE_CONFIRMED` 和 `greedy_outputs_identical=True` 表示本次回读和样例输出一致性检查通过。其他结果按[判读表](#什么证据可以说明复用)排查。若服务启动失败，带回首条关键错误与最后约 20 行脱敏异常。日志保留在 `runs/grkv-round/host01/`，每次重启都换一个新名字。
 
 若要对照相同顺序下关闭 Host 的行为，按下文启动 `device01`，在终端 B 执行 `docker exec -it -w /workspace/GR-kv grkv python3 scripts/grkv_round.py probe device01`，预期为 `CONTROL_RECOMPUTE`。若只验证功能就结束，回到终端 A 按 Ctrl+C 停掉本次服务，释放内存和卡资源。
+
+## Amazon 商品历史短测
+
+用现有 `grkv` 一轮观察容量、负载、复用、时延和传输。若运行过其他服务，先停掉自己的服务。新启动的服务选未用过的名称。先确认分配的卡空闲，团队允许使用 32 GiB 主机内存，脚本还要预留 8 GiB。两个终端都在宿主机执行。
+
+```bash
+# 终端 A
+docker exec -it -w /workspace/GR-kv grkv python3 scripts/grkv_round.py serve items32 --host-gib 32
+# 终端 B，待 A 启动后执行
+docker exec -it -w /workspace/GR-kv grkv python3 scripts/grkv_round.py test items32 --case amazon --rate 35 --seconds 120 --output 3 --profile --verify-host
+```
+
+取 30,000 人池末尾 63,000 条事件的前 4,200 条。历史只用窗口前商品，每件商品分配三个标识 token，每人最多保留最近 332 件，余下位置用固定合成输入补到 1,000。没有历史的用户使用全合成输入。看 `History` 中的真实商品覆盖情况。当前是冻结历史、贪心生成 3 token，无语义 SID、Beam、压缩或 3 万人全量预热。
+
+脚本先做串行诊断，再主测 120 秒，之后另采前 5 秒轨迹，最后单独做受控复访。主测统计不含诊断、采集和探针。采集使用新的缓存盐，175 个请求可能没有自然回读。若有错误导致探针跳过，服务正常时可单独运行 `docker exec -it -w /workspace/GR-kv grkv python3 scripts/grkv_round.py probe items32`。
+
+| 先看摘要中的字段 | 如何判断 |
+| --- | --- |
+| `Graph`、`KV`、`History`、`Plan` | 核对实际容量线索、输入组成和计划发包。图捕获不能单独证明回放 |
+| `Errors`、`Rate`、`Backlog`、`Trend`、`E2E ms` | 区分发送与成功吞吐，检查 100 ms 内完成量、超限、排队与积压。窗口边界可能有晚完成 |
+| `Prompt source`、`Transfer MiB` | 仅在 `reconciled=True` 时解读主测输入 token 的 HBM、Host、重算比例。完整用户驻留率仍为 NA |
+| `Separate probe`、`Profile` | 回读探针通过与主测是否实际发生回读分别判断。采集成功后仍需看时间线才能判断掩盖程度 |
+
+回传 `GRKV FEEDBACK BEGIN` 至 `GRKV FEEDBACK END`。做同输入的设备对照时，停掉自己的上一组服务，再依次使用下面两个终端。Host 内存不足时也可直接从设备组开始。
+
+```bash
+# 终端 A
+docker exec -it -w /workspace/GR-kv grkv python3 scripts/grkv_round.py serve items0 --host-gib 0
+# 终端 B
+docker exec -it -w /workspace/GR-kv grkv python3 scripts/grkv_round.py test items0 --case amazon --rate 35 --seconds 120 --output 3 --profile --verify-host
+```
+
+对比前确认两组的 `order`、`active`、`item_tokens`、模型和 KV 配置一致。不要拿下方 60 秒纯合成历史组做对照。当前入口最长 120 秒，正式 30 分钟测试另行准备。
 
 ## Amazon 配对短测
 
