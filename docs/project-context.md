@@ -4,14 +4,14 @@
 
 **总体目标**　在生成式推荐场景中，同时提升 HBM 命中率、减少 KV 实占并保持推荐质量，满足吞吐与时延要求。目标值与未定口径见[规格表](spec.md)。当前先回答两个问题。**22 GiB 的设备 KV 池能复用多少历史？设备缺失时，从 Host 恢复和重算哪个更快？**
 
-**当前首轮实机方案**　团队已准备 OneRec-1.7B 和 Amazon 评分表。在普通 `grkv` 容器做 [OneRec 预热与分块复用测试](onerec-round.md)，预热 256 人，35 请求/秒持续 120 秒，另采 5 秒并验证 Host 回读。已接入脚本，实机待验证。原始 Qwen3 的[未预热对照](host-kv.md#amazon-商品历史短测)保留。独立 vLLM-GR 的 Beam 路线见 [版本对照](first-run.md#onerec-与-910b-版本对照)。
+**最新实测**　[OneRec 首测](onerec-results.md)已跑通。35 请求/秒的计划发生过载，4,200 次中 1,297 次未发出。窗口吞吐 23.66 请求/秒，实际 2,903 次成功请求的 HBM 块复用率 34.21%，全部超过 100 ms。按当前预热与访问分布，即使无限容量，完整计划在无预取、首访计入的前提下最多复用 50.50%。该上界不能直接用作实际子序列的分母。另见[复现命令](onerec-round.md)、[原版 Qwen3 对照](host-kv.md#amazon-商品历史短测)和[独立 GR 版本](first-run.md#onerec-与-910b-版本对照)。
 
 ## 业界基线和项目进度
 
 | 上游方案 | 已有能力 | 本项目的进度 | 下一步能回答什么 |
 | --- | --- | --- | --- |
 | [vLLM 前缀缓存](https://docs.vllm.ai/en/latest/features/automatic_prefix_caching/) | 复用本地连续前缀，缺失部分重新计算 | 910B3 普通推理、复访和 Profiling 已跑通。固定 22 GiB 的设备对照待测 | Amazon 下的设备复用占比、重算量、排队和时延 |
-| [vLLM-Ascend 原生 CPU 卸载](https://github.com/vllm-project/vllm-ascend/blob/1557e5b95/docs/source/user_guide/feature_guide/kv_cache_cpu_offload.md) | Host 块池、LRU、异步写出与按需恢复 | **当前主线**。[已接入 Host 开关、复访探针和来源统计](host-kv.md)，尚无本项目回读实测 | 先验证回读，再固定 Amazon 顺序比较 Host 开关 |
+| [vLLM-Ascend 原生 CPU 卸载](https://github.com/vllm-project/vllm-ascend/blob/1557e5b95/docs/source/user_guide/feature_guide/kv_cache_cpu_offload.md) | Host 块池、LRU、异步写出与按需恢复 | **当前主线**。主测有 252 个完整块从 Host 恢复，H2D 字节与来源一致 | 补独立输出一致性探针，固定无丢弃的 Amazon 子序列比较 Host 开关 |
 | [vLLM-GR v0.34.0 User KV](https://github.com/vllm-project/vllm-gr/blob/v0.34.0/docs/configuration/README.md#user-history-kv-residency) | 离线 Beam 可按用户和历史版本发布、复用设备完整页，缺失可重算 | 当前 `grkv` 容器没有启用该目录。独立 GR 环境另有[启动说明](first-run.md) | 显式用户目录和历史版本管理能否改善复用。Host 恢复另验 |
 
 以上按所引版本区分上游能力和本项目结果。其他候选方案见[卸载方案比较](host-kv.md#为什么选这个实现)。用户提前加载、逐层和层内预取属于后续研究，尚未在当前主线实现。
@@ -51,7 +51,7 @@
 
 ## Amazon 怎么用
 
-[Video_Games 5-core](https://amazon-reviews-2023.github.io/data_processing/5core.html) 评分表 → 种子 42 无放回抽 30,000 人 → 按时间戳和原始行序排列这批人的事件 → 取最后 63,000 条 → 短测取其中前 2,100 条，按 35 请求/秒等间隔发送 60 秒。实际活跃人数、在途并发和成功吞吐另计。
+[Video_Games 5-core](https://amazon-reviews-2023.github.io/data_processing/5core.html) 评分表 → 种子 42 无放回抽 30,000 人 → 按时间戳和原始行序排列这批人的事件 → 取最后 63,000 条 → 按速率与时长从窗口开头取事件。OneRec 首轮计划取 4,200 条，35 请求/秒持续 120 秒。实际发送量、在途并发和成功吞吐另计。
 
 商品历史短测用 `--case amazon`，窗口前的商品编号加填充共 1,000 token，编号没有学习过商品语义。单独研究访问顺序时加 `--synthetic-history`，每人固定 1,000 个合成 token。两种模式窗口内均不追加商品，只在同一模式、同一窗口长度内比较 Host 开关。见[构造逻辑](../scripts/grkv_round.py)中的 `workload` 和 `prepare`。
 
@@ -66,6 +66,6 @@
 | 性能 | 对照设备复用、Host 恢复、重算三类输入 token 和 E2E | 30 分钟、≥35 请求/秒、≤100 ms、HBM 命中率 >95%。命中单位、是否含 Embedding、首访及延迟统计口径待确认 |
 | 压缩与质量 | 未压缩，合成历史不能评估推荐质量 | KV 压缩率 >50%，NDCG@100 损失 <1%。需同一推荐任务的未压缩对照 |
 
-**本轮交付**　按[实验选择与执行顺序](host-kv.md#现在能做哪些测试)验证回读，再看 Amazon 自然复访是否触发回读及其收益。请求到达时整份历史在 HBM 的驻留率仍未知，不能用逻辑 LRU 或多级 `cached_tokens` 代替。
+**下一步**　按[首测分析](onerec-results.md#下一轮)补探针，在低负载比较 Host 开关。请求到达时整份历史在 HBM 的驻留率仍未知，不能用逻辑 LRU 或多级 `cached_tokens` 代替。
 
 [专家规格与待确认项](spec.md) · [性能分析](profiling.md) · [多窗口分工](workflow.md)

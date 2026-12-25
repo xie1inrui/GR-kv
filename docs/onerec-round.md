@@ -1,6 +1,6 @@
 # OneRec-1.7B 与 Amazon 的 KV 首测
 
-本轮用现有单卡容器 `grkv` 里的普通 vLLM-Ascend 加载 OneRec。先测 HBM 能直接复用多少完整前缀块，多少需要从 Host 读回，35 请求/秒下的时延和排队如何。实际设备运行待团队验证。未启用 vLLM-GR Beam、约束解码、独立 Embedding Cache 或 KV 压缩。Graph 使用后端默认策略，捕获日志不能证明实际回放。
+本轮用现有单卡容器 `grkv` 里的普通 vLLM-Ascend 加载 OneRec。先测 HBM 能直接复用多少完整前缀块，多少需要从 Host 读回，35 请求/秒下的时延和排队如何。[首测实机分析与低负载对照](onerec-results.md)已记录。未启用 vLLM-GR Beam、约束解码、独立 Embedding Cache 或 KV 压缩。Graph 使用后端默认策略，捕获日志不能证明实际回放。
 
 ## 服务器操作
 
