@@ -10,7 +10,7 @@ Memory Management and KV Cache Compression for Generative Recommendation
 
 首阶段以 **Qwen3-1.7B、每用户 1,000 个历史 token、22 GiB KV 池** 为基准。200 人是参考容量，Host 配对实验按块管理实际驻留。优先用一张独占 910B3，排队时可换 910B1。910B4 是参考环境。310P 与 910B 先做同容量、同精度对照，再决定哪些回归可以交给 310P。详见[硬件与迁移测试](docs/baseline.md)和[两张规格表](docs/spec.md)。
 
-**当前工作**　普通 vLLM-Ascend 单卡容器已接入原生 CPU 卸载，实机回读待验证。先做[受控复访](docs/host-kv.md#第一次执行)，再做 [Amazon 开关对照](docs/host-kv.md#amazon-配对短测)。了解[用户级预取与按需回读的区别](docs/host-kv.md#从一次复访理解用户级预取)。
+**当前工作**　[OneRec-1.7B 与 Amazon 单卡首测](docs/onerec-round.md)使用普通 vLLM-Ascend 容器。按窗口前历史做 Prefill，分别报告设备块复用、Host 恢复和重算，主测后另采 Profiling。脚本已接入，实机待验证。另见[用户级预取与按需回读的区别](docs/host-kv.md#从一次复访理解用户级预取)。
 
 [第一阶段的请求分布对照](docs/grkv-round.md)保持原有入口。Host 对照使用稳定用户键，实际 HBM 由 22 GiB 的块池管理。
 

@@ -1,5 +1,7 @@
 # Host KV 基线：从设备淘汰后恢复一份历史
 
+使用本地推荐权重的首测见 [OneRec 与 Amazon](onerec-round.md)。下文命令保留原版 Qwen3 方案，未指定 `--prefill-users` 时不预热 Amazon 用户。
+
 第一轮只加一项能力，即同机 NPU 与 CPU 内存之间的 KV 双向传输。使用现有单卡 `grkv` 容器、Qwen3-1.7B BF16 和未压缩的 KV。暂不引入 SSD、独立 Embedding Cache、真实 SID 或 Beam。以下命令供服务器操作员执行，尚无本项目实机结论。
 
 先读[难题 4 共享基线](project-context.md)中的 1,000 token 例子。需要一次拿到多项指标时，完成[上机检查](#第一次执行)后直接做 [Amazon 商品历史短测](#amazon-商品历史短测)。只查回读链路可单独用 `probe`。

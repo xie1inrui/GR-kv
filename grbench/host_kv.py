@@ -53,9 +53,10 @@ def check_memory(host_gib):
                          "Lower --host-gib or obtain more capacity.")
 
 
-def stable_arrivals(events):
+def stable_arrivals(events, salts=None):
     """LRU is only a shadow counter. Preserve lookup identity across eviction."""
-    salts = {}
+    if salts is None:
+        salts = {}
     for key, _, lru_hit in events:
         if key not in salts:
             salts[key] = secrets.token_urlsafe(32)
@@ -105,6 +106,7 @@ def interval(before, after, expected_tokens, host_enabled):
         device_share=device / expected_tokens if complete else None,
         host_share=external / expected_tokens if complete and host_enabled else None,
         compute_share=computed / expected_tokens if complete else None,
+        lookup_query_tokens=delta("prefix_cache_queries_total"),
         device_lookup_tokens=delta("prompt_tokens_cached_by_source_total/device",
                                    "prefix_cache_hits_total"),
         host_lookup_tokens=delta("prompt_tokens_cached_by_source_total/host"),
@@ -115,6 +117,51 @@ def interval(before, after, expected_tokens, host_enabled):
         load_seconds=transfer("load", "time", "CPU_to_GPU"),
         allocation_failures=delta("kv_offload_allocation_failure_total"),
     )
+
+
+def block_reuse(before, after, sources, summary, history, requested):
+    """Derive reused whole prefix blocks for fixed-length dense, single-rank APC.
+
+    Local *consumed* prefix tokens are distinct from external H2D restores.
+    Keep one query token for logits. Never round a partial hit into a whole block.
+    """
+    sizes = {s["block_size"] for s in (before, after) if "block_size" in s}
+    size = next(iter(sizes)) if len(sizes) == 1 else requested
+    out = dict(block_size=size, size_source="engine" if sizes else ("cli" if requested else "unknown"),
+               eligible=None, device_hits=None, device_rate=None, host_hits=None,
+               host_rate=None, reason=None, lookup_hits=None, lookup_rate=None)
+
+    def unknown(reason):
+        return dict(out, reason=reason)
+
+    if len(sizes) > 1 or (sizes and requested and size != requested):
+        return unknown("block_size_mismatch")
+    if not size or size <= 0 or size >= history:
+        return unknown("unknown_block_size")
+    success = summary["success"]
+    if not success or success != summary["sent"]:
+        return unknown("incomplete_requests")
+    per_prompt = (history - 1) // size
+    eligible = success * per_prompt
+    out.update(eligible=eligible, per_prompt=per_prompt, suffix=history - size * per_prompt)
+    # The scheduler also exposes a local-only lookup counter. Keep this separate
+    # from the consumed prefix: scheduling or preemption can change the counts.
+    lookup = sources["device_lookup_tokens"]
+    if (sources["lookup_query_tokens"] == success * history and lookup is not None
+            and lookup % size == 0 and 0 <= lookup <= eligible * size):
+        out.update(lookup_hits=int(lookup // size), lookup_rate=(lookup // size) / eligible)
+    if not sources["source_counts_match"] or sources["expected_tokens"] != success * history:
+        return unknown("source_counts_unreconciled")
+    local, external = sources["device_tokens"], sources["external_tokens"]
+    if local % size or external % size or (local + external) > eligible * size:
+        return unknown("non_block_aligned_sources")
+    if any(int(k) % size or int(k) > per_prompt * size for k in summary["cached_histogram"]):
+        return unknown("non_block_aligned_response")
+    device_hits, host_hits = int(local // size), int(external // size)
+    out.update(device_hits=device_hits, device_rate=device_hits / eligible,
+               host_hits=host_hits, host_rate=host_hits / eligible,
+               recomputed=eligible - device_hits - host_hits)
+    return out
 
 
 def verdict(phases, host_enabled):

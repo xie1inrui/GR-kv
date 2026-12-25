@@ -30,8 +30,8 @@ ROOT = Path(__file__).resolve().parent
 if ROOT.name == "scripts":
     ROOT = ROOT.parent
 sys.path.insert(0, str(ROOT))
-from scripts.assets import fetch, LOCK
-from grbench import host_kv
+from scripts.assets import fetch, LOCK, ROOT as ASSETS
+from grbench import host_kv, onerec
 from grbench.load import arrivals
 
 REFERENCE = json.loads((ROOT / "configs/reference.json").read_text())
@@ -54,6 +54,13 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def local_onerec():
+    try:
+        return onerec.OneRec(ASSETS, HISTORY, SEED)
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise SystemExit(f"Check local OneRec-1.7B weights and tokenizer: {exc}") from None
+
+
 def serve(args, folder):
     import socket
     with socket.socket() as guard:
@@ -61,7 +68,13 @@ def serve(args, folder):
             guard.bind(("127.0.0.1",args.port))
         except OSError as exc:
             raise SystemExit("Port unavailable. Stop only your own previous service or choose --port. " + str(exc))
-    model = fetch("qwen17", check_only=True)
+    rec = local_onerec() if args.model == "onerec" else None
+    model = rec.path if rec else fetch("qwen17", check_only=True)
+    alias = "onerec17" if rec else MODEL
+    print(f"Local model: {model}  served as {alias}", flush=True)
+    if rec:
+        print(f"OneRec SID vocab a/b/c: {list(map(len, rec.ids))}, "
+              f"{len(rec.weights)} safetensors files. Greedy systems test, no Beam.", flush=True)
     fetch("games", check_only=True)
     if not shutil.which("vllm"):
         raise SystemExit("vllm not found. Run inside the ordinary vLLM-Ascend container.")
@@ -86,12 +99,14 @@ def serve(args, folder):
     optional_timing = "--enable-per-request-metrics" in help_text.stdout
     if transfer and help_text.returncode == 0 and "--kv-transfer-config" not in help_text.stdout:
         raise SystemExit("vLLM CLI lacks --kv-transfer-config. No fallback to a non-offloading server.")
-    cmd = ["vllm","serve",str(model),"--served-model-name",MODEL,
+    cmd = ["vllm","serve",str(model),"--served-model-name",alias,
            "--host","127.0.0.1","--port",str(args.port),"--tensor-parallel-size","1",
            "--dtype","bfloat16","--max-model-len","2048","--max-num-seqs",str(args.max_seqs),
            "--kv-cache-memory-bytes",str(POOL_BYTES),
            "--no-enable-prefix-caching" if args.no_apc else "--enable-prefix-caching",
            "--enable-prompt-tokens-details"]
+    if args.block_size is not None:
+        cmd += ["--block-size", str(args.block_size)]
     if args.eager:
         cmd += ["--enforce-eager"]
     if transfer:
@@ -101,7 +116,12 @@ def serve(args, folder):
     if not args.without_profiler:
         cmd += ["--profiler-config", json.dumps({"profiler":"torch",
                 "torch_profiler_dir":str(folder / "profiling"),"torch_profiler_with_stack":False})]
-    settings = dict(model=MODEL, revision=LOCK["qwen17"]["path"].split("/")[-1],
+    settings = dict(model=alias, checkpoint="OneRec-1.7B" if rec else "Qwen3-1.7B",
+                    revision=rec.path.name if rec else LOCK["qwen17"]["path"].split("/")[-1],
+                    model_config_digest=rec.config_digest if rec else None,
+                    weight_sizes=rec.weights if rec else None,
+                    block_size_requested=args.block_size,
+                    onerec_module_sha256=sha(Path(onerec.__file__)),
                     port=args.port, max_seqs=args.max_seqs, kv_budget_bytes=POOL_BYTES,
                     dtype_requested="bfloat16", prefix_caching_requested=not args.no_apc,
                     execution_requested="eager" if args.eager else "backend-default-graph-candidate",
@@ -154,7 +174,13 @@ def scrape(args, dest=None):
         text = api(args,"/metrics",raw=True,timeout=2).decode()
     except (ValueError, OSError, http.client.HTTPException):
         return data
+    sizes = set()
     for line in text.splitlines():
+        if line.startswith("vllm:cache_config_info{"):
+            size = re.search(r'[{,]\s*block_size="(\d+)"', line)
+            if size:
+                sizes.add(int(size[1]))
+            continue
         if not line.startswith(("vllm:prefix_cache_","vllm:kv_cache_usage","vllm:kv_offload_",
                                 "vllm:external_prefix_cache_","vllm:prompt_tokens_by_source_total",
                                 "vllm:prompt_tokens_cached_by_source_total",
@@ -171,6 +197,8 @@ def scrape(args, dest=None):
             name = host_kv.series_name(m[1], line)
             if name and math.isfinite(value):
                 data[name] = data.get(name,0)+value
+    if sizes:
+        data["block_size"] = next(iter(sizes)) if len(sizes) == 1 else -1
     if dest is not None:
         save(dest, data)
     return data
@@ -226,13 +254,16 @@ def collect_metrics(args,dest):
         save(dest/"metrics-samples.json",samples)
 
 
-def make_body(key, salt, output, history=()):
-    rng = random.Random(SEED * 1000000 + key)
-    prompt = [1000 + key // 1000, 1000 + key % 1000]
-    prompt.extend(rng.randrange(2000, 30000) for _ in range(HISTORY - 2))
-    if history:
-        prompt[-len(history):] = history
-    return json.dumps({"model":MODEL, "prompt":prompt, "temperature":0,
+def make_body(args, key, salt, output, history=()):
+    if args.rec:
+        prompt = args.rec.prompt(key, history)
+    else:
+        rng = random.Random(SEED * 1000000 + key)
+        prompt = [1000 + key // 1000, 1000 + key % 1000]
+        prompt.extend(rng.randrange(2000, 30000) for _ in range(HISTORY - 2))
+        if history:
+            prompt[-len(history):] = history
+    return json.dumps({"model":args.alias, "prompt":prompt, "temperature":0,
                        "max_tokens":output, "ignore_eos":True, "stream":False,
                        "add_special_tokens":False, "cache_salt":salt},
                       separators=(",", ":")).encode("ascii")
@@ -265,8 +296,8 @@ def request(args, body, output, i, t0, due, *, capture_ids=False):
     return record
 
 
-def single(args, key, salt, output, i=0):
-    body = make_body(key, salt, output)
+def single(args, key, salt, output, i=0, history=()):
+    body = make_body(args, key, salt, output, history)
     r = request(args, body, output, i, time.perf_counter(), 0.0)
     if r["status"] != "ok":
         raise SystemExit("Serial request failed: " + r["status"] + ". Inspect server.log.")
@@ -283,7 +314,7 @@ def restore_probe(args, dest):
     enabled = bool(args.host_gib)
     phases = {}
     response_ids = []
-    sample = json.loads(make_body(USERS+100, secrets.token_urlsafe(32), args.output))
+    sample = json.loads(make_body(args, USERS+100, secrets.token_urlsafe(32), args.output))
     sample["return_token_ids"] = True
     body = json.dumps(sample).encode()
 
@@ -366,18 +397,23 @@ def diagnostics(args, out):
     save(out/"pairs.json",result)
     return result
 
-def sid_mapping(path):
-    """Optional external parent_asin -> three existing Qwen token IDs, never generated SIDs."""
+def sid_mapping(path, rec):
+    """Optional parent_asin -> three model token IDs, never raw codebook indices."""
     if not path:
         return None
     mapping = json.loads(path.read_text(encoding="utf8"))
     if not isinstance(mapping, dict) or not mapping:
         raise ValueError("Expected a non-empty JSON object of ASIN -> three token IDs")
-    tokenizer = json.loads((fetch("qwen17", check_only=True) / "tokenizer.json").read_text())
-    allowed = set(tokenizer["model"]["vocab"].values())
-    allowed.update(t["id"] for t in tokenizer.get("added_tokens", []) if not t.get("special"))
+    if rec:
+        stages = rec.allowed
+    else:
+        tokenizer = json.loads((fetch("qwen17", check_only=True) / "tokenizer.json").read_text())
+        allowed = set(tokenizer["model"]["vocab"].values())
+        allowed.update(t["id"] for t in tokenizer.get("added_tokens", []) if not t.get("special"))
+        stages = [allowed] * 3
     for ids in mapping.values():
-        if not isinstance(ids, list) or len(ids)!=3 or any(type(v)!=int or v not in allowed for v in ids):
+        if not isinstance(ids, list) or len(ids)!=3 or any(
+                type(v)!=int or v not in stage for v,stage in zip(ids,stages)):
             raise ValueError("Every mapping entry needs three valid IDs from this tokenizer")
     return mapping
 
@@ -411,10 +447,16 @@ def workload(args, count):
     events.sort()
     split = len(events)-ANCHOR_COUNT
     keys = [row[2] for row in events[split:split+count]]
+    if args.prefill_users:
+        # Only the past is visible. Replay distinct prior users from oldest to newest.
+        recent = list(dict.fromkeys(row[2] for row in reversed(events[:split])))
+        if len(recent) < args.prefill_users:
+            raise ValueError("Not enough distinct pre-window users for the requested prefill")
+        args.prefill_keys = recent[:args.prefill_users][::-1]
     if args.synthetic_history:
         return keys, {}, "synthetic"
-    mapping = sid_mapping(args.sid_map)
-    active = set(keys)
+    mapping = sid_mapping(args.sid_map, args.rec)
+    active = set(keys).union(args.prefill_keys)
     histories = defaultdict(list)
     catalog = {}
     # Three positional base-64 digits of an ordinal. This artificial item ID
@@ -427,36 +469,68 @@ def workload(args, count):
             if asin not in mapping:
                 raise ValueError("Missing mapping for a pre-window item; no silent fallback")
             ids = mapping[asin]
+        elif args.rec:
+            ids = args.rec.item(index)
         else:
             if index>=64**3:
                 raise ValueError("Item catalog exceeds three base-64 digits")
             ids = (3000+index//4096, 3100+(index//64)%64, 3200+index%64)
         histories[uid].extend(ids)
-    keep = ((HISTORY-2)//3)*3
+    keep = args.rec.slots * 3 if args.rec else ((HISTORY-2)//3)*3
     frozen = {uid:seq[-keep:] for uid,seq in histories.items()}
-    return keys, frozen, "provided-ids" if mapping is not None else "item-id-3"
+    return keys, frozen, "provided-ids" if mapping is not None else (
+        "OneRec-SID-ordinal" if args.rec else "item-id-3")
 
 
-def prepare(args, keys, out, histories, encoding):
-    events = list(arrivals(keys, CAP))
+def prefill(args, out, warm, histories):
+    """Use exactly the same complete prompt and cache salt as the later replay."""
+    if not warm:
+        return
+    print(f"Prefill before measurement: {len(warm)} prior Amazon users, one output each.", flush=True)
+    time.sleep(0.5)
+    before = scrape(args, out/"prefill-before.json")
+    start = time.perf_counter()
+    for i,(key, salt, _) in enumerate(warm, 1):
+        single(args, key, salt, 1, history=histories.get(key, ()))
+        if i % 64 == 0 or i == len(warm):
+            print(f"Prefill {i}/{len(warm)}", flush=True)
+    elapsed = time.perf_counter() - start
+    time.sleep(0.5)
+    after = scrape(args, out/"prefill-after.json")
+    counters = host_kv.interval(before, after, len(warm)*HISTORY, bool(args.host_gib))
+    save(out/"prefill.json", dict(users=len(warm), seconds=elapsed, sources=counters))
+    print(f"Prefill finished, observed D2H={mib(counters['store_bytes'])} MiB.", flush=True)
+
+
+def prepare(args, keys, out, histories, encoding, profile):
+    warm = [] if profile else args.prefill_keys
+    events = list(arrivals(warm + keys, CAP))
     if args.host_gib is not None:
-        events = list(host_kv.stable_arrivals(events))
+        # A separate profiling tail can read the same cache without replaying future users.
+        events = list(host_kv.stable_arrivals(events, args.salts if args.prefill_keys else None))
+    prefill(args, out, events[:len(warm)], histories)
+    events = events[len(warm):]
     if args.case in ("hot","mix"):
         for i in range(min(8,len(events))):
             key, salt, _ = events[i]
             single(args,key,salt,args.output)
             events[i] = key, salt, True
-    bodies = [make_body(key,salt,args.output,histories.get(key,())) for key,salt,_ in events]
-    hits = [hit for _,_,hit in events]
+    bodies = [make_body(args,key,salt,args.output,histories.get(key,())) for key,salt,_ in events]
+    continued = bool(profile and args.prefill_keys)
+    hits = [None if continued else hit for _,_,hit in events]
     observed_ids = sum(len(histories.get(k,())) for k in keys)
     plan = dict(case=args.case, ordered_user_keys_sha256=hashlib.sha256(json.dumps(keys).encode()).hexdigest(),
                 active_users=len(set(keys)), user_pool=USERS, requests=len(keys), rate=args.rate,
                 seconds=len(keys)/args.rate, input_tokens=HISTORY, output_tokens=args.output,
-                logical_limit=CAP, logical_opportunities=sum(hits),
+                logical_limit=CAP, logical_opportunities=None if continued else sum(hits),
                 host_gib=args.host_gib, logical_limit_is_shadow=args.host_gib is not None,
                 history_key_policy="stable" if args.host_gib is not None else "rotate-at-cap",
-                logical_opportunity_rate=sum(hits)/len(hits),
-                host_kv_preloaded=False, hot_user_preload=min(8,len(events)) if args.case in ("hot","mix") else 0,
+                logical_opportunity_rate=None if continued else sum(hits)/len(hits),
+                host_kv_preloaded=None if args.host_gib and (warm or continued) else False,
+                hot_user_preload=len(warm) or (min(8,len(events)) if args.case in ("hot","mix") else 0),
+                prefill_overlap_users=len(set(warm).intersection(keys)),
+                prefill_order_sha256=hashlib.sha256(json.dumps(warm).encode()).hexdigest() if warm else None,
+                continues_main=continued,
                 generation="ordinary greedy, frozen histories, synthetic prefix padding, no Beam",
                 encoding=encoding, observed_item_token_fraction=observed_ids/(len(keys)*HISTORY),
                 histories_with_items=len(set(keys).intersection(histories)),
@@ -546,23 +620,28 @@ def aggregate(rows, plan):
 
 def window(args, dest, keys, histories, encoding, profile):
     dest.mkdir()
-    inputs = prepare(args,keys,dest,histories,encoding)
+    inputs = prepare(args,keys,dest,histories,encoding,profile)
     if profile:
+        scrape(args,dest/"before.json")
         save(dest/"markers.json", {"started_ns":time.time_ns()})
         api(args,"/start_profile",method="POST",raw=True,timeout=120)
         try:
             rows = drive(args,dest,inputs)
         finally:
             api(args,"/stop_profile",method="POST",raw=True,timeout=600)
+        scrape(args,dest/"after.json")
     else:
+        print(f"Main window: {args.rate} req/s for {args.seconds}s, then drain.",flush=True)
         with collect_metrics(args,dest):
             rows = drive(args,dest,inputs)
     summary = aggregate(rows,inputs[2])
     summary["profiled"] = profile
-    if not profile and args.host_gib is not None:
-        summary["kv_sources"] = host_kv.interval(
-            read_json(dest/"before.json"), read_json(dest/"after.json"),
-            summary["success"] * HISTORY, bool(args.host_gib))
+    if args.host_gib is not None:
+        before, after = read_json(dest/"before.json"), read_json(dest/"after.json")
+        summary["kv_sources"] = host_kv.interval(before, after, summary["success"] * HISTORY,
+                                                 bool(args.host_gib))
+        summary["block_reuse"] = host_kv.block_reuse(
+            before, after, summary["kv_sources"], summary, HISTORY, args.block_size)
     save(dest/"summary.json",summary)
     return summary
 
@@ -666,6 +745,8 @@ def profile_lines(folder,out):
     result=read_json(out/"profile/summary.json")
     if result:
         lines.append(f"Profile | ok={result['success']}/{result['planned']}  E2E p50/p99={quant(result['e2e_ms'])}/{quant(result['e2e_ms'],'p99')} ms (excluded)")
+        if "kv_sources" in result:
+            lines.append(f"Profile only | KV H2D={mib(result['kv_sources']['load_bytes'])} MiB")
     files=new_profiler_files(folder,out)
     if not files:
         if (out/"profile/markers.json").is_file():
@@ -713,13 +794,24 @@ def host_lines(cfg, plan, summary, out):
     if cfg.get("host_gib") is None:
         return []
     tiers = summary.get("kv_sources", {})
+    blocks = summary.get("block_reuse", {})
+    warm = read_json(out/"baseline/prefill.json")
     lines = [
         f"Offload | Host={cfg['host_gib']} GiB  stable user keys  LRU-{plan['logical_limit']} shadow only",
+        f"HBM blocks | size={blocks.get('block_size') or 'NA'} ({blocks.get('size_source','NA')})  "
+        f"hits={numeric(blocks.get('device_hits'),0)}/{numeric(blocks.get('eligible'),0)}  "
+        f"hit_rate={pct(blocks.get('device_rate'))}  status={blocks.get('reason') or ('derived' if blocks else 'NA')}",
+        f"Eligible blocks | per_input={blocks.get('per_prompt','NA')}  excluded_tail_tokens={blocks.get('suffix','NA')}  "
+        f"Host={numeric(blocks.get('host_hits'),0)}  recomputed={blocks.get('recomputed','NA')}",
         f"Prompt source | HBM={pct(tiers.get('device_share'))}  Host={pct(tiers.get('host_share'))}  compute={pct(tiers.get('compute_share'))}  reconciled={tiers.get('source_counts_match')}",
-        f"Lookup tokens | HBM={numeric(tiers.get('device_lookup_tokens'),0)}  host={numeric(tiers.get('host_lookup_tokens'),0)}  external={numeric(tiers.get('external_lookup_tokens'),0)}",
+        f"Lookup tokens | HBM={numeric(tiers.get('device_lookup_tokens'),0)}  host={numeric(tiers.get('host_lookup_tokens'),0)}  external={numeric(tiers.get('external_lookup_tokens'),0)}  HBM_lookup_block_rate={pct(blocks.get('lookup_rate'))}",
         f"Transfer MiB | D2H={mib(tiers.get('store_bytes'))}  H2D={mib(tiers.get('load_bytes'))}  allocation_failures={numeric(tiers.get('allocation_failures'),0)}",
         f"Transfer cumulative s | D2H={numeric(tiers.get('store_seconds'),4)}  H2D={numeric(tiers.get('load_seconds'),4)}",
     ]
+    if warm:
+        lines.insert(0, f"Prefill excluded | users={warm['users']}  overlapping_users={plan['prefill_overlap_users']}  "
+                     f"order={plan['prefill_order_sha256'][:12]}  D2H={mib(warm['sources']['store_bytes'])} MiB  "
+                     f"elapsed={warm['seconds']:.1f}s")
     return lines + proof_lines(read_json(out/"restore"/"result.json"))
 
 
@@ -737,12 +829,12 @@ def feedback(folder,out):
     errors=", ".join(f"{clean_label(k)}={n}" for k,n in Counter(s["failures"]).most_common(5)) or "none"
     lines=[
         "===== GRKV FEEDBACK BEGIN =====",
-        f"Model | Qwen3-1.7B  BF16 requested  vLLM={clean_label(versions['vllm'])}  Ascend={clean_label(versions['vllm-ascend'])}",
+        f"Model | {cfg.get('checkpoint','Qwen3-1.7B')}  BF16 requested  vLLM={clean_label(versions['vllm'])}  Ascend={clean_label(versions['vllm-ascend'])}",
         f"Graph | requested={cfg['execution_requested']}  log_mode={mode}  capture={capture}  replay=unverified",
         f"KV | requested={cfg['kv_budget_bytes']/2**30:g} GiB  capacity_tokens={tokens}  APC={cfg['prefix_caching_requested']}  max_seqs={cfg['max_seqs']}",
         f"Input | {plan['case']}  {plan['encoding']}  tokens={plan['input_tokens']} -> {plan['output_tokens']}  greedy/no Beam",
         f"Users | pool={plan['user_pool']}  active={plan['active_users']}  LRU={plan['logical_limit']}  preheated={plan['hot_user_preload']}",
-        f"History | users_with_items={plan['histories_with_items']}  item_tokens={pct(plan['observed_item_token_fraction'])}  synthetic remainder",
+        f"History | users_with_items={plan['histories_with_items']}  item_tokens={pct(plan['observed_item_token_fraction'])}  excludes padding and markers",
         f"Plan | {plan['rate']} req/s x {plan['seconds']:g}s  requests={plan['requests']}  workers={plan['workers']}  order={plan['ordered_user_keys_sha256'][:12]}",
         f"LRU | planned revisits in cache={plan.get('logical_opportunities', 'NA')}/{plan['requests']}  capacity/pool={pct(plan['logical_limit']/plan['user_pool'])}",
         "Serial | synthetic, 8 pairs each; first/repeat p50, ms",
@@ -782,11 +874,20 @@ def ready(args,folder):
         raise SystemExit("Start this run with serve first. Use the same run name in both terminals.")
     args.port=cfg["port"]
     args.host_gib=cfg.get("host_gib")
+    args.alias=cfg["model"]
+    args.block_size=cfg.get("block_size_requested")
+    args.prefill_keys=[]
+    args.salts={}
     if args.profile and not cfg["profiler_configured"]:
         raise SystemExit("Server did not enable --profiler-config.")
     if (cfg["script_sha256"]!=sha(Path(__file__)) or cfg["reference_sha256"]!=sha(ROOT/"configs/reference.json")
-            or cfg.get("offload_module_sha256")!=sha(Path(host_kv.__file__))):
+            or cfg.get("offload_module_sha256")!=sha(Path(host_kv.__file__))
+            or cfg.get("onerec_module_sha256")!=sha(Path(onerec.__file__))):
         raise SystemExit("Script or configuration changed. Keep the same version in both terminals.")
+    args.rec=local_onerec() if args.alias=="onerec17" else None
+    if args.rec and (args.rec.config_digest!=cfg["model_config_digest"]
+                     or args.rec.weights!=cfg["weight_sizes"]):
+        raise SystemExit("OneRec snapshot metadata changed since server launch.")
     for _ in range(180):
         if (folder/"stopped").exists():
             raise SystemExit("Server stopped. See server.log.")
@@ -794,7 +895,7 @@ def ready(args,folder):
         if pid.is_file() and not Path("/proc",pid.read_text().strip()).is_dir():
             raise SystemExit("Server PID no longer exists. See server.log.")
         try:
-            if pid.is_file() and any(m.get("id")==MODEL for m in api(args,"/v1/models",timeout=3)["data"]):
+            if pid.is_file() and any(m.get("id")==args.alias for m in api(args,"/v1/models",timeout=3)["data"]):
                 return cfg
         except (OSError,ValueError,http.client.HTTPException):
             pass
@@ -806,16 +907,24 @@ def test(args,folder):
     cfg=ready(args,folder)
     if args.verify_host and args.host_gib is None:
         raise SystemExit("Restart with serve NAME --host-gib 32 or --host-gib 0 for the matched control.")
+    if args.prefill_users and args.host_gib is None:
+        raise SystemExit("Amazon prefill needs stable keys. Specify --host-gib 32 or --host-gib 0 on serve.")
     out=folder/("run-"+args.case+"-"+secrets.token_hex(4))
     out.mkdir()
     print("Local results:",out,flush=True)
-    keys,histories,encoding=workload(args,args.seconds*args.rate)
+    count=args.seconds*args.rate
+    tail=5*args.rate if args.profile and args.prefill_users else 0
+    keys,histories,encoding=workload(args,count+tail)
     print("Serial warmup and paired requests: output lengths 1, 3, 16",flush=True)
     pairs=diagnostics(args,out)
     if cfg["prefix_caching_requested"] and pairs["3"]["repeat"]["cached"] is None:
         print("No per-request cache counter; those fields will remain NA.",flush=True)
-    print(f"Baseline: {args.rate} req/s for {args.seconds}s. Wait for outstanding requests.",flush=True)
-    baseline=window(args,out/"baseline",keys,histories,encoding,False)
+    baseline=window(args,out/"baseline",keys[:count],histories,encoding,False)
+    block_info=baseline.get("block_reuse")
+    if block_info:
+        print(f"Main window saved. HBM blocks={pct(block_info['device_rate'])}, "
+              f"success={baseline['success_per_s']:.2f} req/s, P99={quant(baseline['e2e_ms'],'p99')} ms. "
+              f"Reprint with report {args.name} --run {out.name}.", flush=True)
     status="not requested"
     failed=bool(baseline["failures"])
     if args.profile and baseline["success"] and not (set(baseline["failures"]) - {"client_saturated"}):
@@ -823,7 +932,8 @@ def test(args,folder):
         status="profile control interrupted"
         save(out/"profile-status.json",{"status":status})
         try:
-            short=window(args,out/"profile",keys[:5*args.rate],histories,encoding,True)
+            profile_keys=keys[count:] if tail else keys[:5*args.rate]
+            short=window(args,out/"profile",profile_keys,histories,encoding,True)
             status="start/stop returned 200; verify exported files"
             if short["failures"]:
                 status="capture completed with failed requests"
@@ -905,6 +1015,10 @@ def main():
     commands=p.add_subparsers(dest="command",required=True)
     s=commands.add_parser("serve",help="Start ordinary vLLM-Ascend inside the single-card container")
     s.add_argument("name")
+    s.add_argument("--model",choices=["qwen17","onerec"],default="qwen17",
+                   help="onerec selects the local models/OneRec-1.7B snapshot, with no Qwen fallback")
+    s.add_argument("--block-size",type=int,choices=[16,32,64,128],
+                   help="Request device block size, prefer the runtime metric for reporting")
     s.add_argument("--port",type=int,default=8000)
     s.add_argument("--max-seqs",type=int,default=8)
     s.add_argument("--eager",action="store_true")
@@ -920,6 +1034,8 @@ def main():
     t.add_argument("--case",choices=["amazon","uniform","hot","cold","mix"],default="amazon")
     t.add_argument("--rate",type=int,default=S["target_requests_per_s"])
     t.add_argument("--seconds",type=int,default=60)
+    t.add_argument("--prefill-users",type=int,default=0,
+                   help="Before timing, prefill N distinct recent users from before the Amazon window")
     t.add_argument("--workers",type=int,default=64)
     t.add_argument("--output",type=int,choices=[1,3,16],default=3)
     t.add_argument("--timeout",type=int,default=15)
@@ -928,7 +1044,7 @@ def main():
                    help="After the timed runs, check A/A/256 distinct prefixes/A and the tier counters")
     enc=t.add_mutually_exclusive_group()
     enc.add_argument("--synthetic-history",action="store_true",help="Amazon order only, synthetic history")
-    enc.add_argument("--sid-map",type=Path,help="JSON object mapping parent_asin to three Qwen token IDs")
+    enc.add_argument("--sid-map",type=Path,help="JSON mapping parent_asin to three model token IDs")
     r=commands.add_parser("report",help="Reprint saved feedback without new inference")
     r.add_argument("name")
     r.add_argument("--run",help="Specific run directory name within the session; default newest")
@@ -955,6 +1071,8 @@ def main():
             p.error("Expected 1-100 req/s, 5-120 s, 1-128 workers, 1-300 s timeout and at least 8 requests")
         if a.case!="amazon" and (a.sid_map or a.synthetic_history):
             p.error("Only --case amazon supports item histories")
+        if not 0<=a.prefill_users<=USERS or (a.prefill_users and a.case!="amazon"):
+            p.error("Use --prefill-users only with Amazon and within the user pool")
         return test(a,folder)
 
 
